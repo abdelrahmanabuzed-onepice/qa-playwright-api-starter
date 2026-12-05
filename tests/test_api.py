@@ -193,3 +193,26 @@ def test_reopen_resolved_bug_and_special_characters(app_server: str):
     ).json()
     assert reopened["status"] == "open"
 
+
+def test_search_escapes_sql_like_wildcards(app_server: str):
+    b_pct = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "100% CPU spike in worker", "severity": "high"},
+        timeout=5.0,
+    ).json()
+    httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Normal UI alignment issue", "severity": "low"},
+        timeout=5.0,
+    )
+
+    pct_matches = httpx.get(
+        f"{app_server}/api/bugs", params={"q": "%"}, timeout=5.0
+    ).json()
+    assert [b["id"] for b in pct_matches] == [b_pct["id"]]
+
+    underscore_matches = httpx.get(
+        f"{app_server}/api/bugs", params={"q": "_"}, timeout=5.0
+    ).json()
+    assert underscore_matches == []
+

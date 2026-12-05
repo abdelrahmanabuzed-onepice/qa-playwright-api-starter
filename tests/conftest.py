@@ -28,7 +28,11 @@ def pytest_sessionstart(session):
 def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
-    if report.when == "call" or (report.when in ("setup", "teardown") and report.failed):
+    if (
+        report.when == "call"
+        or (report.when in ("setup", "teardown") and report.failed)
+        or (report.when == "setup" and report.skipped)
+    ):
         _TEST_RESULTS.append(
             {
                 "nodeid": report.nodeid,

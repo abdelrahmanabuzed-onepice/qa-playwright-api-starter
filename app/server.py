@@ -129,6 +129,7 @@ _HTML_PAGE = """<!DOCTYPE html>
   <script>
     let currentFilter = 'all';
     let currentQuery = '';
+    let activeLoadController = null;
 
     function showError(msg) {
       const el = document.getElementById('error-banner');
@@ -138,11 +139,20 @@ _HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function loadBugs() {
+      if (activeLoadController) activeLoadController.abort();
+      activeLoadController = new AbortController();
       const params = new URLSearchParams();
       if (currentFilter !== 'all') params.set('status', currentFilter);
       if (currentQuery) params.set('q', currentQuery);
       const qs = params.toString();
-      const res = await fetch('/api/bugs' + (qs ? '?' + qs : ''));
+      let res;
+      try {
+        res = await fetch('/api/bugs' + (qs ? '?' + qs : ''), { signal: activeLoadController.signal });
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showError('Network error while loading bugs.');
+        return;
+      }
       if (!res.ok) {
         showError('Failed to load bugs (HTTP ' + res.status + ')');
         return;
@@ -176,11 +186,15 @@ _HTML_PAGE = """<!DOCTYPE html>
         toggleBtn.textContent = item.status === 'open' ? 'Resolve' : 'Reopen';
         toggleBtn.onclick = async () => {
           const next = item.status === 'open' ? 'resolved' : 'open';
-          await fetch('/api/bugs/' + item.id, {
+          const res = await fetch('/api/bugs/' + item.id, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ status: next })
           });
+          if (!res.ok) {
+            showError('Failed to update bug (HTTP ' + res.status + ')');
+            return;
+          }
           await loadBugs();
         };
 
@@ -189,7 +203,11 @@ _HTML_PAGE = """<!DOCTYPE html>
         delBtn.className = 'btn-del delete-btn';
         delBtn.textContent = 'Delete';
         delBtn.onclick = async () => {
-          await fetch('/api/bugs/' + item.id, { method: 'DELETE' });
+          const res = await fetch('/api/bugs/' + item.id, { method: 'DELETE' });
+          if (!res.ok) {
+            showError('Failed to delete bug (HTTP ' + res.status + ')');
+            return;
+          }
           await loadBugs();
         };
 
@@ -275,8 +293,15 @@ def create_app(db_path: Path) -> FastAPI:
                 clauses.append("severity = ?")
                 params.append(severity)
             if q and q.strip():
-                clauses.append("LOWER(title) LIKE ?")
-                params.append(f"%{q.strip().lower()}%")
+                escaped_q = (
+                    q.strip()
+                    .lower()
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                clauses.append("LOWER(title) LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped_q}%")
 
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             sql = (
