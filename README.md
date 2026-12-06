@@ -112,6 +112,14 @@ Every push or pull request targeting `main` runs [`.github/workflows/ci.yml`](.g
 
 ---
 
+## Author
+
+Maintained by **Abdelrahman Abouzed** — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [QA Playwright API Starter Overview](https://abdelrahmanabuzed-onepice.github.io/#qa-playwright-api-starter) • [Portfolio Hub](https://abdelrahmanabuzed-onepice.github.io/).
+
+**بالعربية:** بيئة اختبار أتمتة متكاملة لاختبار واجهات برمجة التطبيقات (**FastAPI**) ومتصفح **Playwright Chromium** على سطح المكتب والموبايل مع تصدير تقارير **CSV** و**SARIF** و**Markdown** آمنة.
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).

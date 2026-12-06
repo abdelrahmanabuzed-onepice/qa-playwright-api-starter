@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="author" content="Abdelrahman Abouzed" />
+  <meta name="description" content="QA Bug Tracker & Playwright API verification harness powered by FastAPI, SQLite WAL, Chromium E2E checks, and formula-safe CSV/SARIF/Markdown exports." />
+  <title>QA Bug Tracker</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 32px; }
+    .wrap { max-width: 760px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 24px; width: 100%; }
+    h1 { margin: 0 0 16px; font-size: 24px; color: #f8fafc; }
+    form { display: flex; gap: 10px; margin-bottom: 12px; }
+    input, select, button { padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f1f5f9; font-size: 14px; min-width: 0; }
+    input { flex: 1; }
+    button { background: #4f46e5; border-color: #4f46e5; cursor: pointer; font-weight: 600; }
+    button:hover { background: #6366f1; }
+    .controls { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 14px 0; flex-wrap: wrap; }
+    .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+    .filters button.active { background: #0ea5e9; border-color: #0ea5e9; color: #0f172a; }
+    .search-box { flex: 1; min-width: 180px; }
+    .error { color: #fca5a5; background: rgba(239, 68, 68, 0.12); border: 1px solid #ef4444; padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; display: none; }
+    ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 14px; background: #0f172a; border: 1px solid #334155; border-radius: 10px; }
+    .meta { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
+    .bug-title { overflow-wrap: anywhere; }
+    .badge { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: #334155; text-transform: uppercase; }
+    .badge.open { background: rgba(251, 191, 36, 0.2); color: #fbbf24; }
+    .badge.resolved { background: rgba(52, 211, 153, 0.2); color: #34d399; }
+    .actions { display: flex; gap: 8px; flex-shrink: 0; }
+    .btn-sec { background: #334155; border-color: #475569; }
+    .btn-del { background: #dc2626; border-color: #dc2626; }
+    .header-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .header-bar h1 { margin: 0; }
+    .stats-pill { font-size: 13px; color: #cbd5e1; background: #0f172a; border: 1px solid #334155; padding: 6px 10px; border-radius: 8px; font-variant-numeric: tabular-nums; }
+    .export-links { display: flex; gap: 8px; flex-wrap: wrap; }
+    .export-link { color: #e2e8f0; text-decoration: none; font-size: 13px; font-weight: 600; padding: 6px 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; }
+    .export-link:hover, .export-link:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+    .empty { color: #94a3b8; font-style: italic; padding: 12px 0; }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+    @media (max-width: 640px) {
+      body { padding: 12px; }
+      .wrap { padding: 16px; }
+      form { flex-direction: column; }
+      .controls { flex-direction: column; align-items: stretch; }
+      .search-box { width: 100%; }
+      li { flex-direction: column; align-items: flex-start; }
+      .actions { width: 100%; justify-content: flex-end; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header-bar">
+      <h1>QA Bug &amp; Triage Tracker</h1>
+      <div class="stats-pill" id="stats-summary" aria-live="polite">Open: 0 | Resolved: 0 | Total: 0</div>
+    </div>
+    <div id="error-banner" class="error" role="alert"></div>
+    <form id="bug-form" novalidate>
+      <input id="bug-title" name="title" type="text" placeholder="Describe bug or test failure..." />
+      <select id="bug-severity" name="severity">
+        <option value="low">low</option>
+        <option value="medium" selected>medium</option>
+        <option value="high">high</option>
+        <option value="critical">critical</option>
+      </select>
+      <button id="add-bug-btn" type="submit">Add Bug</button>
+    </form>
+    <div class="controls">
+      <div class="filters">
+        <button type="button" class="filter-btn active" data-filter="all">All</button>
+        <button type="button" class="filter-btn" data-filter="open">Open</button>
+        <button type="button" class="filter-btn" data-filter="resolved">Resolved</button>
+      </div>
+      <input id="bug-search" class="search-box" type="search" placeholder="Search bugs..." aria-label="Search bugs" />
+      <div class="export-links" aria-label="Export Reports">
+        <a class="export-link" href="/api/bugs/export.csv?bom=true">Export CSV</a>
+        <a class="export-link" href="/api/bugs/export.md">Export MD</a>
+        <a class="export-link" href="/api/bugs/export.sarif">Export SARIF</a>
+        <a class="export-link" href="/api/bugs/export.json">Export JSON</a>
+      </div>
+    </div>
+    <div id="empty-state" class="empty">No bugs logged yet.</div>
+    <ul id="bug-list"></ul>
+  </div>
+  <script>
+    let currentFilter = 'all';
+    let currentQuery = '';
+    let activeLoadController = null;
+
+    function showError(msg) {
+      const el = document.getElementById('error-banner');
+      if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
+      el.textContent = msg;
+      el.style.display = 'block';
+    }
+
+    async function loadBugs() {
+      if (activeLoadController) activeLoadController.abort();
+      activeLoadController = new AbortController();
+      const params = new URLSearchParams();
+      if (currentFilter !== 'all') params.set('status', currentFilter);
+      if (currentQuery) params.set('q', currentQuery);
+      const qs = params.toString();
+      let res;
+      try {
+        res = await fetch('/api/bugs' + (qs ? '?' + qs : ''), { signal: activeLoadController.signal });
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showError('Network error while loading bugs.');
+        return;
+      }
+      if (!res.ok) {
+        showError('Failed to load bugs (HTTP ' + res.status + ')');
+        return;
+      }
+      const items = await res.json();
+      const list = document.getElementById('bug-list');
+      const empty = document.getElementById('empty-state');
+      list.innerHTML = '';
+      empty.style.display = items.length ? 'none' : 'block';
+      for (const item of items) {
+        const li = document.createElement('li');
+        li.dataset.id = item.id;
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'bug-title';
+        titleSpan.textContent = item.title;
+        const sevSpan = document.createElement('span');
+        sevSpan.className = 'badge';
+        sevSpan.textContent = item.severity;
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 'badge ' + item.status;
+        statusSpan.textContent = item.status;
+        meta.append(titleSpan, sevSpan, statusSpan);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'btn-sec toggle-btn';
+        toggleBtn.textContent = item.status === 'open' ? 'Resolve' : 'Reopen';
+        toggleBtn.onclick = async () => {
+          const next = item.status === 'open' ? 'resolved' : 'open';
+          const res = await fetch('/api/bugs/' + item.id, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: next })
+          });
+          if (!res.ok) {
+            showError('Failed to update bug (HTTP ' + res.status + ')');
+            return;
+          }
+          await loadBugs();
+        };
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-del delete-btn';
+        delBtn.textContent = 'Delete';
+        delBtn.onclick = async () => {
+          const res = await fetch('/api/bugs/' + item.id, { method: 'DELETE' });
+          if (!res.ok) {
+            showError('Failed to delete bug (HTTP ' + res.status + ')');
+            return;
+          }
+          await loadBugs();
+        };
+
+        actions.append(toggleBtn, delBtn);
+        li.append(meta, actions);
+        list.appendChild(li);
+      }
+      try {
+        const sRes = await fetch('/api/stats');
+        if (sRes.ok) {
+          const st = await sRes.json();
+          const pill = document.getElementById('stats-summary');
+          if (pill) pill.textContent = `Open: ${st.open} | Resolved: ${st.resolved} | Total: ${st.total}`;
+        }
+      } catch (_e) {}
+    }
+
+    document.getElementById('bug-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      showError('');
+      const titleInput = document.getElementById('bug-title');
+      const severityInput = document.getElementById('bug-severity');
+      const title = titleInput.value.trim();
+      if (!title) {
+        showError('Bug title is required.');
+        return;
+      }
+      const res = await fetch('/api/bugs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, severity: severityInput.value })
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        showError(err.detail ? JSON.stringify(err.detail) : 'Failed to create bug');
+        return;
+      }
+      titleInput.value = '';
+      await loadBugs();
+    });
+
+    document.querySelectorAll('.filter-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentFilter = btn.dataset.filter;
+        await loadBugs();
+      });
+    });
+
+    document.getElementById('bug-search').addEventListener('input', async (e) => {
+      currentQuery = e.target.value.trim();
+      await loadBugs();
+    });
+
+    loadBugs();
+  </script>
+</body>
+</html>

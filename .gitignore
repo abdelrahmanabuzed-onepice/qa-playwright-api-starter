@@ -6,3 +6,16 @@ reports/
 .pytest_cache/
 .venv/
 venv/
+# Build, graphify, and test caches
+graphify-out/
+build/
+dist/
+installer_output/
+
+# Internal agent, local DB/env, and graphify artifacts
+AGENT.md
+UPDATES_LOG_AR.md
+*.sqlite3
+.env
+*.env
+*.log

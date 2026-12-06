@@ -1,6 +1,8 @@
 """End-to-end browser UI tests using Playwright Chromium against the live local app."""
 
-from playwright.sync_api import sync_playwright
+import pytest
+
+sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 
 
 def test_ui_create_persists_across_reload(app_server: str):
@@ -100,17 +102,17 @@ def test_ui_search_filter_and_error_banner_recovery(app_server: str):
 
         # Search for "Payment" under All -> 2 items
         page.fill("#bug-search", "Payment")
-        page.wait_for_function("document.querySelectorAll('#bug-list li').length === 2")
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 2")
 
         # Filter Open + Search "Payment" -> 1 item ("Payment receipt typo")
         page.click('.filter-btn[data-filter="open"]')
-        page.wait_for_function("document.querySelectorAll('#bug-list li').length === 1")
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 1")
         assert "Payment receipt typo" in page.locator("#bug-list li").first.inner_text()
 
         # Clear search + switch to All -> 3 items
         page.fill("#bug-search", "")
         page.click('.filter-btn[data-filter="all"]')
-        page.wait_for_function("document.querySelectorAll('#bug-list li').length === 3")
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 3")
 
         # Trigger validation error banner and verify recovery on valid submit
         page.fill("#bug-title", "   ")

@@ -131,7 +131,7 @@ def app_server(tmp_path: Path):
     db_file = tmp_path / "qa_test.sqlite"
     app = create_app(db_file)
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", ws="none")
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)

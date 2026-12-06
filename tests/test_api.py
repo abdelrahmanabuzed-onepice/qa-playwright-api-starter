@@ -216,3 +216,260 @@ def test_search_escapes_sql_like_wildcards(app_server: str):
     ).json()
     assert underscore_matches == []
 
+
+def test_stats_and_safe_csv_export(app_server: str):
+    r1 = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "=CMD|' /C calc'!A0 formula probe", "severity": "critical"},
+        timeout=5.0,
+    ).json()
+    httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Normal regression bug", "severity": "low"},
+        timeout=5.0,
+    )
+    httpx.patch(
+        f"{app_server}/api/bugs/{r1['id']}",
+        json={"status": "resolved"},
+        timeout=5.0,
+    )
+
+    stats = httpx.get(f"{app_server}/api/stats", timeout=5.0).json()
+    assert stats["total"] == 2
+    assert stats["open"] == 1
+    assert stats["resolved"] == 1
+    assert stats["by_severity"]["critical"] == 1
+    assert stats["by_severity"]["low"] == 1
+
+    csv_resp = httpx.get(f"{app_server}/api/bugs/export.csv", timeout=5.0)
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers.get("content-type", "")
+    assert "attachment;" in csv_resp.headers.get("content-disposition", "")
+    assert "'=CMD" in csv_resp.text
+    assert "Normal regression bug" in csv_resp.text
+
+
+def test_security_headers_sarif_export_ip_redaction_and_bug_edit(app_server: str):
+    created = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Leak on 203.0.113.55 vs 127.0.0.1", "severity": "high"},
+        timeout=5.0,
+    ).json()
+    httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Minor cosmetic spacing", "severity": "low"},
+        timeout=5.0,
+    )
+
+    edited = httpx.patch(
+        f"{app_server}/api/bugs/{created['id']}",
+        json={"title": "Auth leak on 203.0.113.55 vs 127.0.0.1", "severity": "critical"},
+        timeout=5.0,
+    )
+    assert edited.status_code == 200
+    assert edited.json()["severity"] == "critical"
+    assert edited.headers.get("x-content-type-options") == "nosniff"
+    assert edited.headers.get("x-frame-options") == "DENY"
+    assert edited.headers.get("referrer-policy") == "no-referrer"
+
+    empty_patch = httpx.patch(f"{app_server}/api/bugs/{created['id']}", json={}, timeout=5.0)
+    assert empty_patch.status_code == 422
+
+    sarif_resp = httpx.get(
+        f"{app_server}/api/bugs/export.sarif",
+        params={"severity": "critical"},
+        timeout=5.0,
+    )
+    assert sarif_resp.status_code == 200
+    sarif = sarif_resp.json()
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"][0]["results"]) == 1
+    msg = sarif["runs"][0]["results"][0]["message"]["text"]
+    assert "203.0.113.55" not in msg
+    assert "[REDACTED-IP]" in msg
+    assert "127.0.0.1" in msg
+
+
+def test_secret_redaction_markdown_export_csv_bom_and_bulk_triage(app_server: str):
+    b1 = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Bearer gsk_1234567890abcdef1234 at https://u:pw@203.0.113.99 | pipe", "severity": "critical"},
+        timeout=5.0,
+    ).json()
+    b2 = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Arabic UI bug تقرير واجهة عربي", "severity": "medium"},
+        timeout=5.0,
+    ).json()
+
+    md_resp = httpx.get(f"{app_server}/api/bugs/export.md", timeout=5.0)
+    assert md_resp.status_code == 200
+    assert md_resp.headers.get("permissions-policy") is not None
+    assert "gsk_1234567890abcdef1234" not in md_resp.text
+    assert "u:pw" not in md_resp.text
+    assert "203.0.113.99" not in md_resp.text
+    assert "[REDACTED-SECRET]" in md_resp.text
+    assert "[REDACTED-IP]" in md_resp.text
+    assert "\\| pipe" in md_resp.text
+
+    bom_csv = httpx.get(f"{app_server}/api/bugs/export.csv", params={"bom": "true"}, timeout=5.0)
+    assert bom_csv.status_code == 200
+    assert bom_csv.content.startswith(b"\xef\xbb\xbf")
+
+    bulk_res = httpx.post(
+        f"{app_server}/api/bugs/bulk",
+        json={"action": "resolve", "ids": [b1["id"], b2["id"]]},
+        timeout=5.0,
+    )
+    assert bulk_res.status_code == 200
+    assert bulk_res.json() == {"action": "resolve", "affected": 2}
+    assert httpx.get(f"{app_server}/api/stats", timeout=5.0).json()["resolved"] == 2
+
+    bulk_del = httpx.post(
+        f"{app_server}/api/bugs/bulk",
+        json={"action": "delete", "ids": [b1["id"]]},
+        timeout=5.0,
+    )
+    assert bulk_del.status_code == 200
+    assert bulk_del.json() == {"action": "delete", "affected": 1}
+
+
+def test_csp_ipv6_win_user_paths_and_spaced_csv_formula_guard(app_server: str):
+    home = httpx.get(f"{app_server}/", timeout=5.0)
+    assert home.status_code == 200
+    assert "frame-ancestors 'none'" in home.headers.get("content-security-policy", "")
+
+    b_tok = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "  =CMD() github_pat_1234567890abcdef1234 xoxb-1234567890-abcdef", "severity": "high"},
+        timeout=5.0,
+    ).json()
+    b_net = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": r"C:\Users\nuns\s.txt C:\Users\Public\ok.txt [2001:db8::1] ::1 10:12:45", "severity": "low"},
+        timeout=5.0,
+    ).json()
+
+    md_text = httpx.get(f"{app_server}/api/bugs/export.md", timeout=5.0).text
+    assert "github_pat_1234567890abcdef1234" not in md_text
+    assert "xoxb-1234567890-abcdef" not in md_text
+    assert r"C:\Users\[REDACTED-USER]\s.txt" in md_text
+    assert r"C:\Users\Public\ok.txt" in md_text
+    assert "2001:db8::1" not in md_text
+    assert "[REDACTED-IP]" in md_text
+    assert "::1" in md_text
+    assert "10:12:45" in md_text
+
+    csv_text = httpx.get(f"{app_server}/api/bugs/export.csv", timeout=5.0).text
+    assert "'=CMD()" in csv_text
+    assert b_tok["id"] > 0 and b_net["id"] > b_tok["id"]
+
+    from app import server as qa_server
+    assert qa_server._safe_csv_cell("  =CMD()") == "'  =CMD()"
+    assert qa_server._safe_csv_cell("line1\r\nline2") == "line1\nline2"
+
+
+def test_junit_xml_import_xxe_guard_and_forward_slash_kv_redaction(app_server: str):
+    from app import server as qa_server
+
+    # 1. Forward-slash Windows paths + Token/KV secrets idempotent redaction
+    raw = "cfg=C:/Users/abdelrahman/secret.txt pub=C:/Users/Public/ok.txt Authorization: Token tok999 x-api-key=secretKey77"
+    once = qa_server._redact_public_ips(raw)
+    twice = qa_server._redact_public_ips(once)
+    assert once == twice
+    assert "C:/Users/[REDACTED-USER]/secret.txt" in once
+    assert "C:/Users/Public/ok.txt" in once
+    assert "abdelrahman" not in once
+    assert "tok999" not in once
+    assert "secretKey77" not in once
+
+    # 2. XXE / DOCTYPE rejected cleanly (HTTP 400)
+    xxe_payload = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><testsuite><testcase name="t"><failure message="&xxe;"/></testcase></testsuite>'
+    xxe_res = httpx.post(f"{app_server}/api/import/junit", json={"xml": xxe_payload}, timeout=5.0)
+    assert xxe_res.status_code == 400
+    assert "XXE" in xxe_res.json()["detail"]
+
+    # 3. Valid JUnit XML imports failures/errors with IP redaction & deduplicates open duplicates
+    junit_xml = """<?xml version="1.0" encoding="utf-8"?>
+    <testsuite name="pytest" tests="3" failures="1" errors="1">
+      <testcase classname="tests.test_net" name="test_pass" time="0.01"/>
+      <testcase classname="tests.test_net" name="test_timeout" time="1.0">
+        <error message="Connection reset from 198.51.100.77"/>
+      </testcase>
+      <testcase classname="tests.test_ui" name="test_layout" time="0.2">
+        <failure message="AssertionError: expected ok"/>
+      </testcase>
+    </testsuite>"""
+    imp1 = httpx.post(f"{app_server}/api/import/junit", json={"xml": junit_xml}, timeout=5.0)
+    assert imp1.status_code == 200
+    d1 = imp1.json()
+    assert d1["imported"] == 2
+    assert d1["skipped_duplicates"] == 0
+    titles = [b["title"] for b in d1["bugs"]]
+    assert any("198.51.100.77" not in t and "[REDACTED-IP]" in t for t in titles)
+    assert d1["bugs"][0]["severity"] == "high"
+    assert d1["bugs"][1]["severity"] == "medium"
+
+    # Second import skips identical open failures cleanly
+    imp2 = httpx.post(f"{app_server}/api/import/junit", json={"xml": junit_xml}, timeout=5.0)
+    assert imp2.status_code == 200
+    assert imp2.json()["imported"] == 0
+    assert imp2.json()["skipped_duplicates"] == 2
+
+    # UI template renders export controls & stats pill
+    home_html = httpx.get(f"{app_server}/", timeout=5.0).text
+    assert "/api/bugs/export.sarif" in home_html
+    assert "/api/bugs/export.json" in home_html
+    assert 'id="stats-summary"' in home_html
+
+
+def test_json_export_proxy_auth_quoted_kv_and_prose_preservation(app_server: str):
+    from app import server as qa_server
+
+    raw = (
+        "Proxy-Authorization: Basic dXNlcjpwYXNz "
+        "X-Api-Key: hdr_sec_88 "
+        "password=\"qSec!\" client_secret='cSec' "
+        "github_pat_1234567890ab Basic docs stay readable"
+    )
+    once = qa_server._redact_public_ips(raw)
+    assert qa_server._redact_public_ips(once) == once
+    assert "dXNlcjpwYXNz" not in once
+    assert "hdr_sec_88" not in once
+    assert "qSec!" not in once
+    assert "cSec" not in once
+    assert "github_pat_1234567890ab" not in once
+    assert "Basic docs stay readable" in once
+
+    b1 = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Leak Proxy-Authorization: Basic secret123 on 198.51.100.77 vs 127.0.0.1", "severity": "critical"},
+        timeout=5.0,
+    ).json()
+    httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Minor label spacing", "severity": "low"},
+        timeout=5.0,
+    )
+    httpx.patch(f"{app_server}/api/bugs/{b1['id']}", json={"status": "resolved"}, timeout=5.0)
+
+    exp = httpx.get(f"{app_server}/api/bugs/export.json", params={"status": "resolved"}, timeout=5.0)
+    assert exp.status_code == 200
+    assert 'filename="qa_bugs.json"' in exp.headers.get("content-disposition", "")
+    data = exp.json()
+    assert data["summary"] == {
+        "total": 1,
+        "open": 0,
+        "resolved": 1,
+        "by_severity": {"low": 0, "medium": 0, "high": 0, "critical": 1},
+    }
+    title_out = data["bugs"][0]["title"]
+    assert "secret123" not in title_out
+    assert "198.51.100.77" not in title_out
+    assert "[REDACTED-IP]" in title_out
+    assert "127.0.0.1" in title_out
+
+
+
+
+

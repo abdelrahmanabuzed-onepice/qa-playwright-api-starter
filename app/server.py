@@ -1,16 +1,111 @@
 """Minimal FastAPI + SQLite (WAL) Bug & Triage Tracker for QA Playwright & API testing."""
 
-import html
-import sqlite3
-from pathlib import Path
-from typing import Literal, Optional
+from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field, field_validator
+import csv
+import html
+import io
+import ipaddress
+import json
+import re
+import sqlite3
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Literal, Optional, Union
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Severity = Literal["low", "medium", "high", "critical"]
 Status = Literal["open", "resolved"]
+
+_TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_BRACKETED_IPV6_RE = re.compile(r"\[([0-9A-Fa-f:.]{2,45})\]")
+_BARE_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f:.]{0,15})(?![A-Za-z0-9:.])")
+_URL_CRED_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s:@]+(?::[^/\s@]*)?@)")
+_BEARER_RE = re.compile(
+    r"(?i)("
+    r"\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token)\s+)?"
+    r"|\b(?:x-api-key|api-key)\s*:\s*"
+    r"|\b(?:bearer|token)\s+"
+    r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)(\b(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access_token|auth_token|client_secret|token|secret(?:_key)?|password|passwd|pwd|auth)\s*[:=]\s*[\"']?)"
+    r"(?!\[REDACTED\b)([^\s,;\'\"]+)"
+)
+_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|gsk_[A-Za-z0-9]{16,}"
+    r"|pplx-[A-Za-z0-9]{16,}"
+    r"|nvapi-[A-Za-z0-9_-]{16,}"
+    r"|csk-[A-Za-z0-9]{16,}"
+    r"|AQ\.[A-Za-z0-9_-]{20,}"
+    r"|SG\.[A-Za-z0-9_-]{16,}"
+    r"|hf_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|AKIA[0-9A-Z]{16})\b"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
+    re.IGNORECASE,
+)
+_LOCAL_IPV4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+)
+_LOCAL_IPV6_NETS = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_local_ip(addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return any(addr.ipv4_mapped in net for net in _LOCAL_IPV4_NETS)
+        return any(addr in net for net in _LOCAL_IPV6_NETS)
+    return any(addr in net for net in _LOCAL_IPV4_NETS)
+
+
+def _redact_public_ips(text: str) -> str:
+    """Mask URL credentials, Bearer/API tokens, Windows user paths, and non-local IPv4/IPv6 addresses."""
+    if not text:
+        return ""
+    cleaned = _URL_CRED_RE.sub(r"\1[REDACTED-SECRET]@", text)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
+    cleaned = _TOKEN_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+
+    def _sub_v6(match: re.Match[str]) -> str:
+        raw_ip = match.group(1)
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return match.group(0)
+        return match.group(0) if _is_local_ip(addr) else "[REDACTED-IP]"
+
+    def _sub_v4(match: re.Match[str]) -> str:
+        raw_ip = match.group(0)
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return raw_ip
+        return raw_ip if _is_local_ip(addr) else "[REDACTED-IP]"
+
+    cleaned = _BRACKETED_IPV6_RE.sub(_sub_v6, cleaned)
+    cleaned = _BARE_IPV6_RE.sub(_sub_v6, cleaned)
+    return _IPV4_RE.sub(_sub_v4, cleaned)
 
 
 class BugCreate(BaseModel):
@@ -27,7 +122,66 @@ class BugCreate(BaseModel):
 
 
 class BugUpdate(BaseModel):
-    status: Status
+    status: Optional[Status] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    severity: Optional[Severity] = None
+
+    @field_validator("title")
+    @classmethod
+    def strip_optional_title(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Title cannot be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> "BugUpdate":
+        if self.status is None and self.title is None and self.severity is None:
+            raise ValueError("At least one field (status, title, severity) must be provided")
+        return self
+
+
+class BugBulkAction(BaseModel):
+    action: Literal["resolve", "reopen", "delete"]
+    ids: list[int] = Field(..., min_length=1, max_length=200)
+
+
+class JUnitImportRequest(BaseModel):
+    xml: str = Field(..., min_length=1, max_length=1_000_000)
+
+
+_XXE_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def parse_junit_failures(xml_text: str) -> list[dict[str, str]]:
+    """Safely parse JUnit XML failures/errors while blocking DOCTYPE/ENTITY XXE declarations."""
+    raw = (xml_text or "").strip()
+    if not raw:
+        raise ValueError("JUnit XML payload must not be empty")
+    if _XXE_DECL_RE.search(raw):
+        raise ValueError("DOCTYPE and ENTITY declarations are rejected (XXE guard)")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed JUnit XML: {exc}") from exc
+
+    extracted: list[dict[str, str]] = []
+    for tc in root.iter("testcase"):
+        tc_name = (tc.attrib.get("name") or "unnamed_test").strip()
+        cls_name = (tc.attrib.get("classname") or "").strip()
+        prefix = f"{cls_name.split('.')[-1]}::{tc_name}" if cls_name else tc_name
+        err_el = tc.find("error")
+        fail_el = tc.find("failure")
+        issue_el = err_el if err_el is not None else fail_el
+        if issue_el is None:
+            continue
+        sev: Severity = "high" if err_el is not None else "medium"
+        msg = (issue_el.attrib.get("message") or (issue_el.text or "").strip().splitlines()[0] if (issue_el.attrib.get("message") or (issue_el.text or "").strip()) else "Test failed").strip()
+        safe_title = _redact_public_ips(f"[JUnit] {prefix}: {msg}").replace("\r", " ").replace("\n", " ")[:120]
+        extracted.append({"title": safe_title, "severity": sev})
+    return extracted
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -36,6 +190,59 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
     return conn
+
+
+def _safe_csv_cell(value: object) -> str:
+    """Neutralize spreadsheet formula-injection prefixes, normalize CRLF, and redact public IPs/secrets."""
+    text = _redact_public_ips(str(value if value is not None else "")).replace("\r\n", "\n")
+    stripped = text.lstrip(" \t\r\n")
+    if text and (text[0] in ("\t", "\r", "\n") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
+        return "'" + text
+    return text
+
+
+def _query_filtered_bugs(
+    db_path: Path,
+    status: Optional[Status],
+    severity: Optional[Severity],
+    q: Optional[str],
+) -> list[sqlite3.Row]:
+    conn = _connect(db_path)
+    try:
+        where_sql, params = _build_filter_sql(status, severity, q)
+        return conn.execute(
+            f"SELECT id, title, severity, status, created_at FROM bugs {where_sql} ORDER BY id ASC",
+            tuple(params),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def _build_filter_sql(
+    status: Optional[Status],
+    severity: Optional[Severity],
+    q: Optional[str],
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if severity:
+        clauses.append("severity = ?")
+        params.append(severity)
+    if q and q.strip():
+        escaped_q = (
+            q.strip()
+            .lower()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        clauses.append("LOWER(title) LIKE ? ESCAPE '\\'")
+        params.append(f"%{escaped_q}%")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
 
 
 def init_db(db_path: Path) -> None:
@@ -58,213 +265,26 @@ def init_db(db_path: Path) -> None:
         conn.close()
 
 
-_HTML_PAGE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QA Bug Tracker</title>
-  <style>
-    *, *::before, *::after { box-sizing: border-box; }
-    body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 32px; }
-    .wrap { max-width: 760px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 24px; width: 100%; }
-    h1 { margin: 0 0 16px; font-size: 24px; color: #f8fafc; }
-    form { display: flex; gap: 10px; margin-bottom: 12px; }
-    input, select, button { padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f1f5f9; font-size: 14px; min-width: 0; }
-    input { flex: 1; }
-    button { background: #4f46e5; border-color: #4f46e5; cursor: pointer; font-weight: 600; }
-    button:hover { background: #6366f1; }
-    .controls { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 14px 0; flex-wrap: wrap; }
-    .filters { display: flex; gap: 8px; flex-wrap: wrap; }
-    .filters button.active { background: #0ea5e9; border-color: #0ea5e9; color: #0f172a; }
-    .search-box { flex: 1; min-width: 180px; }
-    .error { color: #fca5a5; background: rgba(239, 68, 68, 0.12); border: 1px solid #ef4444; padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; display: none; }
-    ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
-    li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 14px; background: #0f172a; border: 1px solid #334155; border-radius: 10px; }
-    .meta { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
-    .bug-title { overflow-wrap: anywhere; }
-    .badge { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: #334155; text-transform: uppercase; }
-    .badge.open { background: rgba(251, 191, 36, 0.2); color: #fbbf24; }
-    .badge.resolved { background: rgba(52, 211, 153, 0.2); color: #34d399; }
-    .actions { display: flex; gap: 8px; flex-shrink: 0; }
-    .btn-sec { background: #334155; border-color: #475569; }
-    .btn-del { background: #dc2626; border-color: #dc2626; }
-    .empty { color: #94a3b8; font-style: italic; padding: 12px 0; }
-    @media (max-width: 640px) {
-      body { padding: 12px; }
-      .wrap { padding: 16px; }
-      form { flex-direction: column; }
-      .controls { flex-direction: column; align-items: stretch; }
-      .search-box { width: 100%; }
-      li { flex-direction: column; align-items: flex-start; }
-      .actions { width: 100%; justify-content: flex-end; }
-    }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <h1>QA Bug &amp; Triage Tracker</h1>
-    <div id="error-banner" class="error" role="alert"></div>
-    <form id="bug-form" novalidate>
-      <input id="bug-title" name="title" type="text" placeholder="Describe bug or test failure..." />
-      <select id="bug-severity" name="severity">
-        <option value="low">low</option>
-        <option value="medium" selected>medium</option>
-        <option value="high">high</option>
-        <option value="critical">critical</option>
-      </select>
-      <button id="add-bug-btn" type="submit">Add Bug</button>
-    </form>
-    <div class="controls">
-      <div class="filters">
-        <button type="button" class="filter-btn active" data-filter="all">All</button>
-        <button type="button" class="filter-btn" data-filter="open">Open</button>
-        <button type="button" class="filter-btn" data-filter="resolved">Resolved</button>
-      </div>
-      <input id="bug-search" class="search-box" type="search" placeholder="Search bugs..." aria-label="Search bugs" />
-    </div>
-    <div id="empty-state" class="empty">No bugs logged yet.</div>
-    <ul id="bug-list"></ul>
-  </div>
-  <script>
-    let currentFilter = 'all';
-    let currentQuery = '';
-    let activeLoadController = null;
-
-    function showError(msg) {
-      const el = document.getElementById('error-banner');
-      if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
-      el.textContent = msg;
-      el.style.display = 'block';
-    }
-
-    async function loadBugs() {
-      if (activeLoadController) activeLoadController.abort();
-      activeLoadController = new AbortController();
-      const params = new URLSearchParams();
-      if (currentFilter !== 'all') params.set('status', currentFilter);
-      if (currentQuery) params.set('q', currentQuery);
-      const qs = params.toString();
-      let res;
-      try {
-        res = await fetch('/api/bugs' + (qs ? '?' + qs : ''), { signal: activeLoadController.signal });
-      } catch (err) {
-        if (err && err.name === 'AbortError') return;
-        showError('Network error while loading bugs.');
-        return;
-      }
-      if (!res.ok) {
-        showError('Failed to load bugs (HTTP ' + res.status + ')');
-        return;
-      }
-      const items = await res.json();
-      const list = document.getElementById('bug-list');
-      const empty = document.getElementById('empty-state');
-      list.innerHTML = '';
-      empty.style.display = items.length ? 'none' : 'block';
-      for (const item of items) {
-        const li = document.createElement('li');
-        li.dataset.id = item.id;
-        const meta = document.createElement('div');
-        meta.className = 'meta';
-        const titleSpan = document.createElement('span');
-        titleSpan.className = 'bug-title';
-        titleSpan.textContent = item.title;
-        const sevSpan = document.createElement('span');
-        sevSpan.className = 'badge';
-        sevSpan.textContent = item.severity;
-        const statusSpan = document.createElement('span');
-        statusSpan.className = 'badge ' + item.status;
-        statusSpan.textContent = item.status;
-        meta.append(titleSpan, sevSpan, statusSpan);
-
-        const actions = document.createElement('div');
-        actions.className = 'actions';
-        const toggleBtn = document.createElement('button');
-        toggleBtn.type = 'button';
-        toggleBtn.className = 'btn-sec toggle-btn';
-        toggleBtn.textContent = item.status === 'open' ? 'Resolve' : 'Reopen';
-        toggleBtn.onclick = async () => {
-          const next = item.status === 'open' ? 'resolved' : 'open';
-          const res = await fetch('/api/bugs/' + item.id, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: next })
-          });
-          if (!res.ok) {
-            showError('Failed to update bug (HTTP ' + res.status + ')');
-            return;
-          }
-          await loadBugs();
-        };
-
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'btn-del delete-btn';
-        delBtn.textContent = 'Delete';
-        delBtn.onclick = async () => {
-          const res = await fetch('/api/bugs/' + item.id, { method: 'DELETE' });
-          if (!res.ok) {
-            showError('Failed to delete bug (HTTP ' + res.status + ')');
-            return;
-          }
-          await loadBugs();
-        };
-
-        actions.append(toggleBtn, delBtn);
-        li.append(meta, actions);
-        list.appendChild(li);
-      }
-    }
-
-    document.getElementById('bug-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      showError('');
-      const titleInput = document.getElementById('bug-title');
-      const severityInput = document.getElementById('bug-severity');
-      const title = titleInput.value.trim();
-      if (!title) {
-        showError('Bug title is required.');
-        return;
-      }
-      const res = await fetch('/api/bugs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, severity: severityInput.value })
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        showError(err.detail ? JSON.stringify(err.detail) : 'Failed to create bug');
-        return;
-      }
-      titleInput.value = '';
-      await loadBugs();
-    });
-
-    document.querySelectorAll('.filter-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        currentFilter = btn.dataset.filter;
-        await loadBugs();
-      });
-    });
-
-    document.getElementById('bug-search').addEventListener('input', async (e) => {
-      currentQuery = e.target.value.trim();
-      await loadBugs();
-    });
-
-    loadBugs();
-  </script>
-</body>
-</html>
-"""
-
-
 def create_app(db_path: Path) -> FastAPI:
     init_db(db_path)
-    app = FastAPI(title="QA Bug Tracker API", version="1.0.0")
+    app = FastAPI(title="QA Bug Tracker API", version="1.1.0")
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cache-Control", "no-store")
+        if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+            )
+        return response
 
     @app.get("/health")
     def health():
@@ -272,7 +292,169 @@ def create_app(db_path: Path) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        return HTMLResponse(content=_HTML_PAGE)
+        template_path = _TEMPLATES_DIR / "index.html"
+        return HTMLResponse(content=template_path.read_text(encoding="utf-8"))
+
+    @app.get("/api/stats")
+    def bug_stats():
+        conn = _connect(db_path)
+        try:
+            by_status = {"open": 0, "resolved": 0}
+            for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM bugs GROUP BY status"):
+                if row["status"] in by_status:
+                    by_status[row["status"]] = int(row["cnt"])
+            by_severity = {"low": 0, "medium": 0, "high": 0, "critical": 0}
+            for row in conn.execute("SELECT severity, COUNT(*) AS cnt FROM bugs GROUP BY severity"):
+                if row["severity"] in by_severity:
+                    by_severity[row["severity"]] = int(row["cnt"])
+            return {
+                "total": by_status["open"] + by_status["resolved"],
+                "open": by_status["open"],
+                "resolved": by_status["resolved"],
+                "by_severity": by_severity,
+            }
+        finally:
+            conn.close()
+
+    @app.get("/api/bugs/export.csv")
+    def export_bugs_csv(
+        status: Optional[Status] = Query(default=None),
+        severity: Optional[Severity] = Query(default=None),
+        q: Optional[str] = Query(default=None, max_length=120),
+        bom: bool = Query(default=False),
+    ):
+        rows = _query_filtered_bugs(db_path, status, severity, q)
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=["id", "title", "severity", "status", "created_at"])
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(
+                {
+                    "id": r["id"],
+                    "title": _safe_csv_cell(r["title"]),
+                    "severity": _safe_csv_cell(r["severity"]),
+                    "status": _safe_csv_cell(r["status"]),
+                    "created_at": _safe_csv_cell(r["created_at"]),
+                }
+            )
+        csv_body = ("\ufeff" + buf.getvalue()) if bom else buf.getvalue()
+        return Response(
+            content=csv_body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="qa_bugs.csv"'},
+        )
+
+    @app.get("/api/bugs/export.md")
+    def export_bugs_markdown(
+        status: Optional[Status] = Query(default=None),
+        severity: Optional[Severity] = Query(default=None),
+        q: Optional[str] = Query(default=None, max_length=120),
+    ):
+        rows = _query_filtered_bugs(db_path, status, severity, q)
+
+        lines = [
+            "# QA Bug & Triage Report",
+            "",
+            "| ID | Severity | Status | Title | Created (UTC) |",
+            "| ---: | :--- | :--- | :--- | :--- |",
+        ]
+        for r in rows:
+            title_cell = (
+                _redact_public_ips(str(r["title"]))
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .replace("|", "\\|")
+            )
+            lines.append(
+                f"| {r['id']} | {r['severity']} | {r['status']} | {title_cell} | {r['created_at']} |"
+            )
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="qa_bugs.md"'},
+        )
+
+    @app.get("/api/bugs/export.sarif")
+    def export_bugs_sarif(
+        status: Optional[Status] = Query(default=None),
+        severity: Optional[Severity] = Query(default=None),
+        q: Optional[str] = Query(default=None, max_length=120),
+    ):
+        rows = _query_filtered_bugs(db_path, status, severity, q)
+
+        sev_to_level = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
+        results = []
+        for r in rows:
+            sev = str(r["severity"]).lower()
+            title_safe = _redact_public_ips(str(r["title"]))
+            results.append(
+                {
+                    "ruleId": f"qa_bug_{sev}",
+                    "level": sev_to_level.get(sev, "warning"),
+                    "message": {"text": f"[#{r['id']}] ({r['status']}) {title_safe}"},
+                    "properties": {
+                        "bug_id": int(r["id"]),
+                        "severity": sev,
+                        "status": str(r["status"]),
+                        "created_at": str(r["created_at"]),
+                    },
+                }
+            )
+        sarif = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{"tool": {"driver": {"name": "QA Bug Tracker API", "version": "1.1.0"}}, "results": results}],
+        }
+        return JSONResponse(
+            content=sarif,
+            media_type="application/sarif+json; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="qa_bugs.sarif.json"'},
+        )
+
+    @app.get("/api/bugs/export.json")
+    def export_bugs_json(
+        status: Optional[Status] = Query(default=None),
+        severity: Optional[Severity] = Query(default=None),
+        q: Optional[str] = Query(default=None, max_length=120),
+    ):
+        rows = _query_filtered_bugs(db_path, status, severity, q)
+        by_severity = {"low": 0, "medium": 0, "high": 0, "critical": 0}
+        open_cnt = 0
+        resolved_cnt = 0
+        exported = []
+        for r in rows:
+            sev = str(r["severity"]).lower()
+            st = str(r["status"]).lower()
+            if sev in by_severity:
+                by_severity[sev] += 1
+            if st == "resolved":
+                resolved_cnt += 1
+            else:
+                open_cnt += 1
+            exported.append(
+                {
+                    "id": int(r["id"]),
+                    "title": _redact_public_ips(str(r["title"] or "")),
+                    "severity": sev,
+                    "status": st,
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        payload = {
+            "summary": {
+                "total": len(exported),
+                "open": open_cnt,
+                "resolved": resolved_cnt,
+                "by_severity": by_severity,
+            },
+            "bugs": exported,
+        }
+        return JSONResponse(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="qa_bugs.json"'},
+        )
 
     @app.get("/api/bugs")
     def list_bugs(
@@ -284,39 +466,25 @@ def create_app(db_path: Path) -> FastAPI:
     ):
         conn = _connect(db_path)
         try:
-            clauses = []
-            params: list[object] = []
-            if status:
-                clauses.append("status = ?")
-                params.append(status)
-            if severity:
-                clauses.append("severity = ?")
-                params.append(severity)
-            if q and q.strip():
-                escaped_q = (
-                    q.strip()
-                    .lower()
-                    .replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
-                )
-                clauses.append("LOWER(title) LIKE ? ESCAPE '\\'")
-                params.append(f"%{escaped_q}%")
-
-            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            where_sql, params = _build_filter_sql(status, severity, q)
             sql = (
                 "SELECT id, title, severity, status, created_at FROM bugs "
                 f"{where_sql} ORDER BY id ASC LIMIT ? OFFSET ?"
             )
             params.extend([limit, offset])
             rows = conn.execute(sql, tuple(params)).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["title"] = _redact_public_ips(str(d.get("title") or ""))
+                out.append(d)
+            return out
         finally:
             conn.close()
 
     @app.post("/api/bugs", status_code=201)
     def create_bug(payload: BugCreate):
-        clean_title = html.unescape(payload.title)
+        clean_title = _redact_public_ips(html.unescape(payload.title))
         conn = _connect(db_path)
         try:
             cur = conn.execute(
@@ -334,11 +502,24 @@ def create_app(db_path: Path) -> FastAPI:
 
     @app.patch("/api/bugs/{bug_id}")
     def update_bug(bug_id: int, payload: BugUpdate):
+        updates: list[str] = []
+        params: list[object] = []
+        if payload.status is not None:
+            updates.append("status = ?")
+            params.append(payload.status)
+        if payload.title is not None:
+            updates.append("title = ?")
+            params.append(_redact_public_ips(html.unescape(payload.title)))
+        if payload.severity is not None:
+            updates.append("severity = ?")
+            params.append(payload.severity)
+        params.append(bug_id)
+
         conn = _connect(db_path)
         try:
             cur = conn.execute(
-                "UPDATE bugs SET status = ? WHERE id = ?",
-                (payload.status, bug_id),
+                f"UPDATE bugs SET {', '.join(updates)} WHERE id = ?",
+                tuple(params),
             )
             conn.commit()
             if cur.rowcount == 0:
@@ -348,6 +529,63 @@ def create_app(db_path: Path) -> FastAPI:
                 (bug_id,),
             ).fetchone()
             return dict(row)
+        finally:
+            conn.close()
+
+    @app.post("/api/bugs/bulk")
+    def bulk_update_bugs(payload: BugBulkAction):
+        clean_ids = list(dict.fromkeys(int(i) for i in payload.ids if int(i) > 0))
+        if not clean_ids:
+            raise HTTPException(status_code=422, detail="At least one positive bug ID is required")
+        placeholders = ",".join("?" for _ in clean_ids)
+        conn = _connect(db_path)
+        try:
+            if payload.action == "delete":
+                cur = conn.execute(f"DELETE FROM bugs WHERE id IN ({placeholders})", tuple(clean_ids))
+            else:
+                new_status = "resolved" if payload.action == "resolve" else "open"
+                cur = conn.execute(
+                    f"UPDATE bugs SET status = ? WHERE id IN ({placeholders})",
+                    (new_status, *clean_ids),
+                )
+            conn.commit()
+            return {"action": payload.action, "affected": int(cur.rowcount)}
+        finally:
+            conn.close()
+
+    @app.post("/api/import/junit")
+    def import_junit_bugs(payload: JUnitImportRequest):
+        try:
+            items = parse_junit_failures(payload.xml)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_redact_public_ips(str(exc)))
+        if not items:
+            return {"imported": 0, "skipped_duplicates": 0, "bugs": []}
+        conn = _connect(db_path)
+        try:
+            existing_open = {
+                str(r["title"])
+                for r in conn.execute("SELECT title FROM bugs WHERE status = 'open'").fetchall()
+            }
+            created_bugs = []
+            skipped = 0
+            for item in items:
+                if item["title"] in existing_open:
+                    skipped += 1
+                    continue
+                cur = conn.execute(
+                    "INSERT INTO bugs (title, severity, status) VALUES (?, ?, 'open')",
+                    (item["title"], item["severity"]),
+                )
+                row = conn.execute(
+                    "SELECT id, title, severity, status, created_at FROM bugs WHERE id = ?",
+                    (cur.lastrowid,),
+                ).fetchone()
+                if row:
+                    created_bugs.append(dict(row))
+                    existing_open.add(item["title"])
+            conn.commit()
+            return {"imported": len(created_bugs), "skipped_duplicates": skipped, "bugs": created_bugs}
         finally:
             conn.close()
 
