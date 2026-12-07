@@ -27,26 +27,27 @@ _BARE_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-
 _URL_CRED_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s:@]+(?::[^/\s@]*)?@)")
 _BEARER_RE = re.compile(
     r"(?i)("
-    r"\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:x-api-key|api-key)\s*:\s*"
-    r"|\b(?:bearer|token)\s+"
+    r"\b(?:proxy-)?authorization[\"']?\s*:\s*[\"']?(?:(?:bearer|basic|token)\s+)?"
+    r"|\b(?:x-goog-api-key|x-api-key|api-key)[\"']?\s*:\s*[\"']?"
+    r"|\bbearer\s+"
+    r"|\b(?:basic|token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
     r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)(\b(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access_token|auth_token|client_secret|token|secret(?:_key)?|password|passwd|pwd|auth)\s*[:=]\s*[\"']?)"
+    r"(?i)((?:--|\b)(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret(?:_key)?|password|passwd|pwd|auth)[\"']?\s*[:=]\s*[\"']?)"
     r"(?!\[REDACTED\b)([^\s,;\'\"]+)"
 )
 _TOKEN_RE = re.compile(
     r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|gsk_[A-Za-z0-9]{16,}"
-    r"|pplx-[A-Za-z0-9]{16,}"
-    r"|nvapi-[A-Za-z0-9_-]{16,}"
-    r"|csk-[A-Za-z0-9]{16,}"
+    r"|gsk_[A-Za-z0-9_-]{12,}"
+    r"|pplx-[A-Za-z0-9_-]{12,}"
+    r"|nvapi-[A-Za-z0-9_-]{12,}"
+    r"|csk-[A-Za-z0-9_-]{12,}"
     r"|AQ\.[A-Za-z0-9_-]{20,}"
     r"|SG\.[A-Za-z0-9_-]{16,}"
-    r"|hf_[A-Za-z0-9]{16,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
-    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9_-]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16})\b"
@@ -54,6 +55,9 @@ _TOKEN_RE = re.compile(
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
     re.IGNORECASE,
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _LOCAL_IPV4_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -70,6 +74,8 @@ _LOCAL_IPV6_NETS = (
 
 
 def _is_local_ip(addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    if addr.is_unspecified:
+        return True
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
             return any(addr.ipv4_mapped in net for net in _LOCAL_IPV4_NETS)
@@ -78,7 +84,7 @@ def _is_local_ip(addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> b
 
 
 def _redact_public_ips(text: str) -> str:
-    """Mask URL credentials, Bearer/API tokens, Windows user paths, and non-local IPv4/IPv6 addresses."""
+    """Mask URL credentials, Bearer/API tokens, Windows/Linux user paths, and non-local IPv4/IPv6."""
     if not text:
         return ""
     cleaned = _URL_CRED_RE.sub(r"\1[REDACTED-SECRET]@", text)
@@ -86,6 +92,7 @@ def _redact_public_ips(text: str) -> str:
     cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
     def _sub_v6(match: re.Match[str]) -> str:
         raw_ip = match.group(1)
@@ -152,7 +159,7 @@ class JUnitImportRequest(BaseModel):
     xml: str = Field(..., min_length=1, max_length=1_000_000)
 
 
-_XXE_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XXE_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b", re.IGNORECASE)
 
 
 def parse_junit_failures(xml_text: str) -> list[dict[str, str]]:
@@ -277,6 +284,8 @@ def create_app(db_path: Path) -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
         response.headers.setdefault("Cache-Control", "no-store")
         if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
             response.headers.setdefault(

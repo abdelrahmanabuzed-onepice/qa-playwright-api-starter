@@ -470,6 +470,42 @@ def test_json_export_proxy_auth_quoted_kv_and_prose_preservation(app_server: str
     assert "127.0.0.1" in title_out
 
 
+def test_corp_headers_xxe_dtd_prose_json_secrets_and_linux_home_redaction(app_server: str):
+    from app import server as qa_server
+
+    raw = (
+        "Token bucket ok; Basic docs ready; bind=0.0.0.0:8080; home=/home/abdelrahman/bin; "
+        "--password=\"qSec!\" {\"client_secret\": \"sec_12345\", \"Proxy-Authorization\": \"Basic dXNlcjpwYXNz\"} "
+        "x-goog-api-key: raw_goog_1 Authorization: raw_hdr_2 "
+        "ci=ghs_serviceToken1234 pat=github_pat_1234567890abcd hf=hf_abcdef123456"
+    )
+    once = qa_server._redact_public_ips(raw)
+    assert qa_server._redact_public_ips(once) == once
+    assert "Token bucket ok" in once
+    assert "Basic docs ready" in once
+    assert "bind=0.0.0.0:8080" in once
+    assert "/home/[REDACTED-USER]/bin" in once
+    assert "abdelrahman" not in once
+    assert "--password=\"[REDACTED-SECRET]\"" in once
+    assert "\"client_secret\": \"[REDACTED-SECRET]\"" in once
+    assert "\"Proxy-Authorization\": \"Basic [REDACTED-SECRET]\"" in once
+    for leaked in ("qSec!", "sec_12345", "dXNlcjpwYXNz", "raw_goog_1", "raw_hdr_2", "ghs_serviceToken1234", "github_pat_1234567890abcd", "hf_abcdef123456"):
+        assert leaked not in once
+
+    health = httpx.get(f"{app_server}/health", timeout=5.0)
+    assert health.status_code == 200
+    assert health.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert health.headers.get("x-permitted-cross-domain-policies") == "none"
+
+    dtd_res = httpx.post(
+        f"{app_server}/api/import/junit",
+        json={"xml": '<?xml version="1.0"?><!ELEMENT foo ANY><testsuite/>'},
+        timeout=5.0,
+    )
+    assert dtd_res.status_code == 400
+    assert "XXE" in dtd_res.json()["detail"]
+
+
 
 
 
