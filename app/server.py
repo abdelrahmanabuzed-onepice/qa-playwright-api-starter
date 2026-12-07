@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Literal, Optional, Union
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -34,17 +34,19 @@ _BEARER_RE = re.compile(
     r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)((?:--|\b)(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret(?:_key)?|password|passwd|pwd|auth)[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)(--(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret(?:[_-]?key)?|password|passwd|pwd|auth)"
+    r"(?:[\"']?\s*[:=]\s*[\"']?|\s+(?![\"']?\[REDACTED\b))"
+    r"|\b(?:x-api-key|x-goog-api-key|apikey|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret(?:[_-]?key)?|password|passwd|pwd|auth)[\"']?\s*[:=]\s*[\"']?)"
     r"(?!\[REDACTED\b)([^\s,;\'\"]+)"
 )
 _TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
-    r"|AQ\.[A-Za-z0-9_-]{20,}"
-    r"|SG\.[A-Za-z0-9_-]{16,}"
+    r"|AQ\.[A-Za-z0-9_-]{12,}"
+    r"|SG\.[A-Za-z0-9_-]{12,}"
     r"|hf_[A-Za-z0-9_-]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_-]{12,}"
@@ -53,11 +55,11 @@ _TOKEN_RE = re.compile(
     r"|AKIA[0-9A-Z]{16})\b"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|<USER>|\[REDACTED-USER\])(?:[\\/;>\"']|$))([^\\/:*?\"<>|\r\n';]+)",
     re.IGNORECASE,
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|;|>|$))([^/\s\\:*?\"<>|\r\n';]+)"
 )
 _LOCAL_IPV4_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -115,6 +117,19 @@ def _redact_public_ips(text: str) -> str:
     return _IPV4_RE.sub(_sub_v4, cleaned)
 
 
+_CTRL_CHARS_RE = re.compile(r"[\x01-\x1f\x7f]+")
+
+
+def _sanitize_bug_title(value: str) -> str:
+    """Reject NUL bytes, flatten control characters, and verify non-blank content after HTML unescaping."""
+    if "\x00" in value:
+        raise ValueError("Title cannot contain NUL bytes")
+    cleaned = _CTRL_CHARS_RE.sub(" ", value).strip()
+    if not cleaned or not html.unescape(cleaned).strip():
+        raise ValueError("Title cannot be blank")
+    return cleaned
+
+
 class BugCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
     severity: Severity = "medium"
@@ -122,10 +137,7 @@ class BugCreate(BaseModel):
     @field_validator("title")
     @classmethod
     def strip_and_require_non_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Title cannot be blank")
-        return cleaned
+        return _sanitize_bug_title(value)
 
 
 class BugUpdate(BaseModel):
@@ -138,10 +150,7 @@ class BugUpdate(BaseModel):
     def strip_optional_title(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Title cannot be blank")
-        return cleaned
+        return _sanitize_bug_title(value)
 
     @model_validator(mode="after")
     def require_any_field(self) -> "BugUpdate":
@@ -160,10 +169,13 @@ class JUnitImportRequest(BaseModel):
 
 
 _XXE_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b", re.IGNORECASE)
+_MAX_JUNIT_FAILURES = 500
 
 
 def parse_junit_failures(xml_text: str) -> list[dict[str, str]]:
     """Safely parse JUnit XML failures/errors while blocking DOCTYPE/ENTITY XXE declarations."""
+    if "\x00" in (xml_text or ""):
+        raise ValueError("Malformed JUnit XML: NUL byte rejected")
     raw = (xml_text or "").strip()
     if not raw:
         raise ValueError("JUnit XML payload must not be empty")
@@ -184,9 +196,15 @@ def parse_junit_failures(xml_text: str) -> list[dict[str, str]]:
         issue_el = err_el if err_el is not None else fail_el
         if issue_el is None:
             continue
+        if len(extracted) >= _MAX_JUNIT_FAILURES:
+            raise ValueError(f"JUnit XML exceeds maximum failure import limit ({_MAX_JUNIT_FAILURES})")
         sev: Severity = "high" if err_el is not None else "medium"
-        msg = (issue_el.attrib.get("message") or (issue_el.text or "").strip().splitlines()[0] if (issue_el.attrib.get("message") or (issue_el.text or "").strip()) else "Test failed").strip()
-        safe_title = _redact_public_ips(f"[JUnit] {prefix}: {msg}").replace("\r", " ").replace("\n", " ")[:120]
+        raw_attr_msg = (issue_el.attrib.get("message") or "").strip()
+        body_lines = (issue_el.text or "").strip().splitlines()
+        raw_body_msg = body_lines[0].strip() if body_lines else ""
+        msg = raw_attr_msg or raw_body_msg or "Test failed"
+        normalized = _CTRL_CHARS_RE.sub(" ", f"[JUnit] {prefix}: {msg}").strip()
+        safe_title = _redact_public_ips(normalized)[:120]
         extracted.append({"title": safe_title, "severity": sev})
     return extracted
 
@@ -202,10 +220,16 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 def _safe_csv_cell(value: object) -> str:
     """Neutralize spreadsheet formula-injection prefixes, normalize CRLF, and redact public IPs/secrets."""
     text = _redact_public_ips(str(value if value is not None else "")).replace("\r\n", "\n")
-    stripped = text.lstrip(" \t\r\n")
-    if text and (text[0] in ("\t", "\r", "\n") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
+    stripped = text.lstrip()
+    if text and (text[0] in ("\t", "\r", "\n", "\v", "\f") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
         return "'" + text
     return text
+
+
+def _md_cell(value: object) -> str:
+    """Escape Markdown table cells while redacting secrets and public IPs."""
+    text = _redact_public_ips(str(value if value is not None else ""))
+    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "\\`")
 
 
 def _query_filtered_bugs(
@@ -369,14 +393,8 @@ def create_app(db_path: Path) -> FastAPI:
             "| ---: | :--- | :--- | :--- | :--- |",
         ]
         for r in rows:
-            title_cell = (
-                _redact_public_ips(str(r["title"]))
-                .replace("\r", " ")
-                .replace("\n", " ")
-                .replace("|", "\\|")
-            )
             lines.append(
-                f"| {r['id']} | {r['severity']} | {r['status']} | {title_cell} | {r['created_at']} |"
+                f"| {_md_cell(r['id'])} | {_md_cell(r['severity'])} | {_md_cell(r['status'])} | {_md_cell(r['title'])} | {_md_cell(r['created_at'])} |"
             )
         return Response(
             content="\n".join(lines) + "\n",
@@ -491,9 +509,27 @@ def create_app(db_path: Path) -> FastAPI:
         finally:
             conn.close()
 
+    @app.get("/api/bugs/{bug_id}")
+    def get_bug(bug_id: int = ApiPath(..., ge=1)):
+        conn = _connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT id, title, severity, status, created_at FROM bugs WHERE id = ?",
+                (bug_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Bug not found")
+            d = dict(row)
+            d["title"] = _redact_public_ips(str(d.get("title") or ""))
+            return d
+        finally:
+            conn.close()
+
     @app.post("/api/bugs", status_code=201)
     def create_bug(payload: BugCreate):
-        clean_title = _redact_public_ips(html.unescape(payload.title))
+        clean_title = _redact_public_ips(html.unescape(payload.title)).strip()
+        if not clean_title:
+            raise HTTPException(status_code=422, detail="Title cannot be blank")
         conn = _connect(db_path)
         try:
             cur = conn.execute(
@@ -510,15 +546,18 @@ def create_app(db_path: Path) -> FastAPI:
             conn.close()
 
     @app.patch("/api/bugs/{bug_id}")
-    def update_bug(bug_id: int, payload: BugUpdate):
+    def update_bug(payload: BugUpdate, bug_id: int = ApiPath(..., ge=1)):
         updates: list[str] = []
         params: list[object] = []
         if payload.status is not None:
             updates.append("status = ?")
             params.append(payload.status)
         if payload.title is not None:
+            clean_title = _redact_public_ips(html.unescape(payload.title)).strip()
+            if not clean_title:
+                raise HTTPException(status_code=422, detail="Title cannot be blank")
             updates.append("title = ?")
-            params.append(_redact_public_ips(html.unescape(payload.title)))
+            params.append(clean_title)
         if payload.severity is not None:
             updates.append("severity = ?")
             params.append(payload.severity)
@@ -599,7 +638,7 @@ def create_app(db_path: Path) -> FastAPI:
             conn.close()
 
     @app.delete("/api/bugs/{bug_id}")
-    def delete_bug(bug_id: int):
+    def delete_bug(bug_id: int = ApiPath(..., ge=1)):
         conn = _connect(db_path)
         try:
             cur = conn.execute("DELETE FROM bugs WHERE id = ?", (bug_id,))

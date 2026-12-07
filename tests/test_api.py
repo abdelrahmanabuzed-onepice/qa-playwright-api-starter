@@ -506,6 +506,68 @@ def test_corp_headers_xxe_dtd_prose_json_secrets_and_linux_home_redaction(app_se
     assert "XXE" in dtd_res.json()["detail"]
 
 
+def test_get_bug_by_id_bounds_junit_blank_msg_csv_nbsp_markdown_backtick_and_redaction(app_server: str):
+    import pytest
+    from app import server as qa_server
+
+    # 1. GET /api/bugs/{id} + positive bug_id validation (<=0 returns 422) + 404 on missing positive id
+    created = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Single fetch check via `code` | col at 203.0.113.44", "severity": "high"},
+        timeout=5.0,
+    )
+    assert created.status_code == 201
+    bug_id = created.json()["id"]
+
+    fetched = httpx.get(f"{app_server}/api/bugs/{bug_id}", timeout=5.0)
+    assert fetched.status_code == 200
+    assert fetched.json()["id"] == bug_id
+    assert "203.0.113.44" not in fetched.json()["title"]
+    assert "[REDACTED-IP]" in fetched.json()["title"]
+
+    assert httpx.get(f"{app_server}/api/bugs/999999", timeout=5.0).status_code == 404
+    assert httpx.get(f"{app_server}/api/bugs/0", timeout=5.0).status_code == 422
+    assert httpx.patch(f"{app_server}/api/bugs/0", json={"status": "resolved"}, timeout=5.0).status_code == 422
+    assert httpx.delete(f"{app_server}/api/bugs/-1", timeout=5.0).status_code == 422
+
+    # 2. Reject NUL byte and whitespace/nbsp-only titles with HTTP 422
+    assert httpx.post(f"{app_server}/api/bugs", json={"title": "bad\x00title"}, timeout=5.0).status_code == 422
+    assert httpx.post(f"{app_server}/api/bugs", json={"title": "&nbsp; &#32;"}, timeout=5.0).status_code == 422
+
+    # 3. Markdown escapes backticks & pipes uniformly via _md_cell, CSV blocks NBSP/vertical-tab formulas
+    md_text = httpx.get(f"{app_server}/api/bugs/export.md", timeout=5.0).text
+    assert "\\`code\\`" in md_text
+    assert "\\| col" in md_text
+    assert qa_server._safe_csv_cell("\u00a0=1+1") == "'\u00a0=1+1"
+    assert qa_server._safe_csv_cell("\x0b=CMD()") == "'\x0b=CMD()"
+
+    # 4. Secret & path redaction upgrades: whitespace --flag, secret-key, 12+ sk-/AQ./SG., ';' delimiter
+    raw_secret = (
+        "--api-key cliSecret99 secret-key=kvSec77 "
+        "sk-live-Abcdef123456 AQ.Abcdef123456 SG.Abcdef123456 "
+        r"win=C:\Users\Abdelrahman;ok nix=/home/abdelrahman;ok "
+        "Token bucket prose stays clear"
+    )
+    redacted = qa_server._redact_public_ips(raw_secret)
+    assert qa_server._redact_public_ips(redacted) == redacted
+    for leaked in ("cliSecret99", "kvSec77", "sk-live-Abcdef123456", "AQ.Abcdef123456", "SG.Abcdef123456", "Abdelrahman", "abdelrahman"):
+        assert leaked not in redacted
+    assert "--api-key [REDACTED-SECRET]" in redacted
+    assert r"C:\Users\[REDACTED-USER];ok" in redacted
+    assert "/home/[REDACTED-USER];ok" in redacted
+    assert "Token bucket prose stays clear" in redacted
+
+    # 5. JUnit parser falls back to body text when message="   " and rejects NUL bytes
+    with pytest.raises(ValueError, match="NUL"):
+        qa_server.parse_junit_failures("<testsuite>\x00</testsuite>")
+    parsed = qa_server.parse_junit_failures(
+        '<testsuite><testcase name="t_blank"><failure message="   ">AssertionError: fallback detail\nmore</failure></testcase></testsuite>'
+    )
+    assert len(parsed) == 1
+    assert "AssertionError: fallback detail" in parsed[0]["title"]
+
+
+
 
 
 

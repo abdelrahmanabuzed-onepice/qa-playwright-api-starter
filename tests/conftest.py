@@ -11,7 +11,7 @@ import httpx
 import pytest
 import uvicorn
 
-from app.server import create_app
+from app.server import _redact_public_ips, create_app
 
 
 _TEST_RESULTS: list[dict] = []
@@ -57,8 +57,9 @@ def pytest_sessionfinish(session, exitstatus):
     rows_html = []
     for r in _TEST_RESULTS:
         badge_cls = r["outcome"].lower()
+        safe_detail = _redact_public_ips(str(r["detail"])) if r["detail"] else ""
         detail_html = (
-            f"<pre>{html.escape(r['detail'])}</pre>" if r["detail"] else "<span class='muted'>—</span>"
+            f"<pre>{html.escape(safe_detail)}</pre>" if safe_detail else "<span class='muted'>—</span>"
         )
         rows_html.append(
             "<tr>"
