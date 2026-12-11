@@ -108,6 +108,16 @@ def test_ui_search_filter_and_error_banner_recovery(app_server: str):
         page.click('.filter-btn[data-filter="open"]')
         page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 1")
         assert "Payment receipt typo" in page.locator("#bug-list li").first.inner_text()
+        csv_href = page.locator("#export-csv").get_attribute("href") or ""
+        md_href = page.locator("#export-md").get_attribute("href") or ""
+        assert "status=open" in csv_href and "q=Payment" in csv_href and "bom=true" in csv_href
+        assert "status=open" in md_href and "q=Payment" in md_href
+
+        # Live DNS-rebinding Host header check against running server
+        import httpx
+
+        evil_resp = httpx.get(f"{app_server}/health", headers={"Host": "evil.example:8000"}, timeout=2.0)
+        assert evil_resp.status_code == 403
 
         # Clear search + switch to All -> 3 items
         page.fill("#bug-search", "")
@@ -149,12 +159,49 @@ def test_ui_mobile_viewport_responsive(app_server: str):
         assert overflow["scrollWidth"] <= overflow["innerWidth"]
 
         # Key controls and list item fit within 390px viewport width
-        for selector in ("#bug-title", "#add-bug-btn", "#bug-search", "#bug-list li"):
+        for selector in ("#bug-title", "#add-bug-btn", "#bug-search", "#severity-filter", "#bug-list li"):
             box = page.locator(selector).first.bounding_box()
             assert box is not None
             assert box["x"] >= 0
             assert box["x"] + box["width"] <= 390.5
 
         context.close()
+        browser.close()
+
+
+def test_ui_severity_filter_export_links_and_error_recovery(app_server: str):
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(app_server, wait_until="networkidle")
+
+        for title, sev in [
+            ("Critical auth crash", "critical"),
+            ("High latency timeout", "high"),
+        ]:
+            page.fill("#bug-title", title)
+            page.select_option("#bug-severity", sev)
+            page.click("#add-bug-btn")
+            page.locator(f"#bug-list li:has-text('{title}')").wait_for(state="visible", timeout=5000)
+
+        # Trigger error banner via blank submission
+        page.fill("#bug-title", "   ")
+        page.click("#add-bug-btn")
+        banner = page.locator("#error-banner")
+        banner.wait_for(state="visible", timeout=3000)
+
+        # Selecting severity filter reloads list cleanly, clears stale error banner, and syncs all export links
+        page.select_option("#severity-filter", "critical")
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 1")
+        assert "Critical auth crash" in page.locator("#bug-list li").first.inner_text()
+        assert not banner.is_visible()
+
+        for export_sel in ("#export-csv", "#export-md", "#export-sarif", "#export-json"):
+            href = page.locator(export_sel).get_attribute("href") or ""
+            assert "severity=critical" in href
+
+        # Reset severity filter back to all
+        page.select_option("#severity-filter", "all")
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 2")
         browser.close()
 

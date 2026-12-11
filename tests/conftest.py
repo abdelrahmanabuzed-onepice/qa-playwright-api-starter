@@ -11,7 +11,7 @@ import httpx
 import pytest
 import uvicorn
 
-from app.server import _redact_public_ips, create_app
+from app.server import _redact_public_ips, atomic_write_text, create_app
 
 
 _TEST_RESULTS: list[dict] = []
@@ -61,9 +61,10 @@ def pytest_sessionfinish(session, exitstatus):
         detail_html = (
             f"<pre>{html.escape(safe_detail)}</pre>" if safe_detail else "<span class='muted'>—</span>"
         )
+        safe_nodeid = _redact_public_ips(str(r["nodeid"]))
         rows_html.append(
             "<tr>"
-            f"<td><code>{html.escape(r['nodeid'])}</code></td>"
+            f"<td><code>{html.escape(safe_nodeid)}</code></td>"
             f"<td><span class='badge {badge_cls}'>{html.escape(r['outcome'])}</span></td>"
             f"<td>{r['duration']:.3f}s</td>"
             f"<td>{detail_html}</td>"
@@ -117,7 +118,7 @@ def pytest_sessionfinish(session, exitstatus):
 </body>
 </html>
 """
-    report_path.write_text(doc, encoding="utf-8")
+    atomic_write_text(report_path, doc, encoding="utf-8")
 
 
 def _find_free_port() -> int:

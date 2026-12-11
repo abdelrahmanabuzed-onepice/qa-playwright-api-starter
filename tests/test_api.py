@@ -1,5 +1,7 @@
 """REST API integration tests using httpx against the live local FastAPI server."""
 
+from pathlib import Path
+
 import httpx
 
 
@@ -346,7 +348,7 @@ def test_csp_ipv6_win_user_paths_and_spaced_csv_formula_guard(app_server: str):
     ).json()
     b_net = httpx.post(
         f"{app_server}/api/bugs",
-        json={"title": r"C:\Users\nuns\s.txt C:\Users\Public\ok.txt [2001:db8::1] ::1 10:12:45", "severity": "low"},
+        json={"title": r"C:\Users\sampleuser\s.txt C:\Users\Public\ok.txt [2001:db8::1] ::1 10:12:45", "severity": "low"},
         timeout=5.0,
     ).json()
 
@@ -567,7 +569,754 @@ def test_get_bug_by_id_bounds_junit_blank_msg_csv_nbsp_markdown_backtick_and_red
     assert "AssertionError: fallback detail" in parsed[0]["title"]
 
 
+def test_bom_junit_xml_dotted_ipv4_oid_private_key_brackets_and_sarif_rules(app_server: str):
+    from app import server as qa_server
+
+    raw = (
+        "Alert on 203.0.113.5. File report_198.51.100.7.log "
+        "oid=1.2.3.4.5 snmp=1.3.6.1.4.1 "
+        "--private-key privSec99 {Bearer tokSec77} "
+        "sg=SG.abcdef123456.part2 "
+        r"[C:\Users\abdelrahman] [/home/abdelrahman]"
+    )
+    once = qa_server._redact_public_ips(raw)
+    assert qa_server._redact_public_ips(once) == once
+    assert "Alert on [REDACTED-IP]." in once
+    assert "report_[REDACTED-IP].log" in once
+    for leaked in ("203.0.113.5", "198.51.100.7", "privSec99", "tokSec77", "SG.abcdef123456.part2", "abdelrahman"):
+        assert leaked not in once
+    assert "oid=1.2.3.4.5" in once
+    assert "snmp=1.3.6.1.4.1" in once
+    assert "{Bearer [REDACTED-SECRET]}" in once
+    assert r"[C:\Users\[REDACTED-USER]]" in once
+    assert "[/home/[REDACTED-USER]]" in once
+
+    bom_xml = '\ufeff<?xml version="1.0" encoding="utf-8"?><testsuite><testcase classname="mod" name="test_bom_ar"><failure message="فشل الاختبار عند 203.0.113.88"/></testcase></testsuite>'
+    imp = httpx.post(f"{app_server}/api/import/junit", json={"xml": bom_xml}, timeout=5.0)
+    assert imp.status_code == 200
+    assert imp.json()["imported"] == 1
+    assert "203.0.113.88" not in imp.json()["bugs"][0]["title"]
+    assert "فشل الاختبار" in imp.json()["bugs"][0]["title"]
+
+    sarif = httpx.get(f"{app_server}/api/bugs/export.sarif", timeout=5.0).json()
+    driver = sarif["runs"][0]["tool"]["driver"]
+    rule_ids_declared = {r["id"] for r in driver["rules"]}
+    assert "qa_bug_medium" in rule_ids_declared
+    for res in sarif["runs"][0]["results"]:
+        assert res["ruleId"] in rule_ids_declared
+        assert "\n" not in res["message"]["text"]
 
 
+def test_cycle280_entity_nul_ctrl_guards_boolean_bulk_ids_and_json_path_redaction(app_server: str):
+    import json
+    from app import server as qa_server
 
+    # 1. Entity-encoded whitespace/control chars (&#10;&#13;) are stripped & rejected if empty, and &#10; is flattened
+    ctrl_only = httpx.post(f"{app_server}/api/bugs", json={"title": "&#10;&#13;"}, timeout=5.0)
+    assert ctrl_only.status_code == 422
+
+    lf_res = httpx.post(f"{app_server}/api/bugs", json={"title": "Line1&#10;Line2"}, timeout=5.0)
+    assert lf_res.status_code == 201
+    created = lf_res.json()
+    assert "\n" not in created["title"]
+    assert created["title"] == "Line1 Line2"
+
+    # 2. PATCH rejects NUL bytes and control-only entities too
+    patch_nul = httpx.patch(f"{app_server}/api/bugs/{created['id']}", json={"title": "Patch\x00Bad"}, timeout=5.0)
+    assert patch_nul.status_code == 422
+    patch_ctrl = httpx.patch(f"{app_server}/api/bugs/{created['id']}", json={"title": "&#9;&#10;"}, timeout=5.0)
+    assert patch_ctrl.status_code == 422
+
+    # 3. Bulk endpoint rejects boolean IDs before Pydantic coerces True -> 1
+    bad_bulk = httpx.post(f"{app_server}/api/bugs/bulk", json={"action": "resolve", "ids": [True]}, timeout=5.0)
+    assert bad_bulk.status_code == 422
+
+    # 4. Redactor preserves JSON structure, commas, parens, and trailing periods cleanly
+    json_blob = (
+        r'{"win":"C:\\Users\\abdelrahman","nix":"/home/abdelrahman",'
+        r'"pub":"C:/Users/Public","brew":"/home/linuxbrew","note":"SG.Abcdef123456."}'
+    )
+    parsed = json.loads(qa_server._redact_public_ips(json_blob))
+    assert parsed["win"] == r"C:\Users\[REDACTED-USER]"
+    assert parsed["nix"] == "/home/[REDACTED-USER]"
+    assert parsed["pub"] == "C:/Users/Public"
+    assert parsed["brew"] == "/home/linuxbrew"
+    assert parsed["note"] == "[REDACTED-SECRET]."
+
+    delimited = r"(token=parenSec) win=C:\Users\abdelrahman,role=admin nix=/home/abdelrahman} logged C:\Users\abdelrahman ok"
+    once = qa_server._redact_public_ips(delimited)
+    assert "(token=[REDACTED-SECRET])" in once
+    assert r"win=C:\Users\[REDACTED-USER],role=admin" in once
+    assert "nix=/home/[REDACTED-USER]}" in once
+    assert r"logged C:\Users\[REDACTED-USER] ok" in once
+    assert qa_server._redact_public_ips(once) == once
+
+
+def test_cycle304_query_at_bearer_paren_junit_safe_truncate_cr_csv_and_bulk_ids(app_server: str):
+    from app import server as qa_server
+
+    raw = (
+        "hook=https://example.com?email=ops@corp.org "
+        "hdr=(Authorization: Bearer secretTok99) cfg=(api_key=parenSec77) "
+        "sg=SG.Abcdef123456.a local_net=0.1.2.3"
+    )
+    once = qa_server._redact_public_ips(raw)
+    assert qa_server._redact_public_ips(once) == once
+    assert "email=ops@corp.org" in once
+    assert "hdr=(Authorization: Bearer [REDACTED-SECRET])" in once
+    assert "cfg=(api_key=[REDACTED-SECRET])" in once
+    assert "secretTok99" not in once
+    assert "parenSec77" not in once
+    assert "SG.Abcdef123456.a" not in once
+    assert "local_net=0.1.2.3" in once
+
+    assert qa_server._safe_csv_cell("a\rb") == "a\nb"
+
+    long_prefix = "x" * 105
+    long_xml = f'<testsuite><testcase name="t_trunc"><failure message="{long_prefix} 198.51.100.77"/></testcase></testsuite>'
+    parsed = qa_server.parse_junit_failures(long_xml)
+    assert len(parsed) == 1
+    assert "198.51.100.77" not in parsed[0]["title"]
+    assert "[REDA" not in parsed[0]["title"]
+
+    neg_bulk = httpx.post(f"{app_server}/api/bugs/bulk", json={"action": "resolve", "ids": [-5, 1]}, timeout=5.0)
+    assert neg_bulk.status_code == 422
+
+
+def test_cycle326_safe_truncate_fragment_junit_testcase_cap_nul_query_symlink_db_and_atomic_report(
+    app_server: str, tmp_path: Path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+    import pytest
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    # 1. Partial "[REDACTED-*" prefix truncation at boundary 120 never leaves fragments
+    for pad_len in range(96, 106):
+        xml = (
+            f'<testsuite><testcase name="t"><failure message="{"x" * pad_len} 198.51.100.77"/></testcase></testsuite>'
+        )
+        items = qa_server.parse_junit_failures(xml)
+        assert len(items) == 1
+        title = items[0]["title"]
+        assert "198.51.100.77" not in title
+        assert not title.endswith("[")
+        assert "[RE" not in title or "[REDACTED-IP]" in title
+
+    # 2. JUnit testcase scan cap blocks >5000-element benign DoS XML payloads & non-str inputs
+    with pytest.raises(ValueError, match="must be a string"):
+        qa_server.parse_junit_failures(None)  # type: ignore[arg-type]
+    many_cases = "<testsuite>" + "<testcase name='ok'/>" * (qa_server._MAX_JUNIT_TESTCASES + 1) + "</testsuite>"
+    with pytest.raises(ValueError, match="maximum testcase limit"):
+        qa_server.parse_junit_failures(many_cases)
+
+    # 3. Search query with NUL byte returns clean HTTP 400 across list and export routes
+    for route in ("/api/bugs", "/api/bugs/export.csv", "/api/bugs/export.md", "/api/bugs/export.sarif", "/api/bugs/export.json"):
+        res = httpx.get(f"{app_server}{route}", params={"q": "abc\x00def"}, timeout=5.0)
+        assert res.status_code == 400
+
+    # 4. Symlink / NTFS reparse point / control-char rejection on DB, template, and atomic_write_text
+    with pytest.raises(ValueError, match="control characters"):
+        qa_server.init_db(Path("bad\x01.db"))
+    with pytest.raises(ValueError, match="control characters"):
+        qa_server.atomic_write_text(Path("bad\x01.html"), "hi")
+
+    real_islink = os.path.islink
+    sym_db = tmp_path / "sym.db"
+    sym_out = tmp_path / "sym.html"
+    monkeypatch.setattr("os.path.islink", lambda p: Path(p) in (sym_db, sym_out) or real_islink(p))
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        qa_server.init_db(sym_db)
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        qa_server.atomic_write_text(sym_out, "hello")
+    monkeypatch.undo()
+
+    real_lstat = os.lstat
+    rep_db = tmp_path / "rep.db"
+    monkeypatch.setattr(
+        "os.lstat",
+        lambda p: SimpleNamespace(st_mode=0, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        if Path(p) == rep_db
+        else real_lstat(p),
+    )
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        qa_server.create_app(rep_db)
+    monkeypatch.undo()
+
+    clean_out = tmp_path / "out_rep" / "report.html"
+    qa_server.atomic_write_text(clean_out, "<h1>ok</h1>")
+    assert clean_out.read_text(encoding="utf-8") == "<h1>ok</h1>"
+    assert not list(clean_out.parent.glob(".qa_*.tmp"))
+
+    local_app = qa_server.create_app(tmp_path / "clean.db")
+    local_client = TestClient(local_app)
+    monkeypatch.setattr(qa_server, "is_symlink_or_reparse", lambda p: Path(p).name == "index.html")
+    assert local_client.get("/").status_code == 500
+
+
+def test_cycle352_nonnumeric_port_extended_secrets_ancestor_guards_and_template(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    import stat
+    from types import SimpleNamespace
+    import pytest
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    # 1. nonnumeric port + extended secrets + non-str guards + idempotency
+    raw = (
+        "InvalidURL: nonnumeric port: 'alice:SuperPass99@198.51.100.42' "
+        "proxy_password=pSecret1 smtp_pass=sSecret2 db_password=dSecret3 "
+        "session_token=sess4 csrf_token=csrf5 x-csrf-token: xcsrf6 X-Auth-Token: xauth7"
+    )
+    once = qa_server._redact_public_ips(raw)
+    for leaked in (
+        "alice",
+        "SuperPass99",
+        "pSecret1",
+        "sSecret2",
+        "dSecret3",
+        "sess4",
+        "csrf5",
+        "xcsrf6",
+        "xauth7",
+        "198.51.100.42",
+    ):
+        assert leaked not in once
+    assert "[REDACTED-SECRET]" in once
+    assert "[REDACTED-IP]" in once
+    assert qa_server._redact_public_ips(once) == once
+    assert qa_server._redact_public_ips(None) == ""  # type: ignore[arg-type]
+    assert qa_server._redact_public_ips(12345) == "12345"  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="must be a string"):
+        qa_server._sanitize_bug_title(None)  # type: ignore[arg-type]
+
+    # 2. Ancestor NTFS junction rejection & OneDrive cloud tag pass-through
+    safe_dir = tmp_path / "parent_dir"
+    safe_dir.mkdir()
+    nested_db = safe_dir / "db_sub" / "bugs.sqlite"
+    nested_out = safe_dir / "out_sub" / "report.html"
+    assert qa_server.has_symlink_or_reparse_ancestor(nested_db) is False
+
+    real_lstat = os.lstat
+
+    def _onedrive_lstat(path_arg, *args, **kwargs):
+        if os.fspath(path_arg) == str(safe_dir):
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o755,
+                st_file_attributes=0x400,
+                st_reparse_tag=0x9000101A,
+            )
+        return real_lstat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", _onedrive_lstat)
+        assert qa_server.is_symlink_or_reparse(safe_dir) is False
+        assert qa_server.has_symlink_or_reparse_ancestor(nested_db) is False
+
+    def _junction_parent_lstat(path_arg, *args, **kwargs):
+        if os.fspath(path_arg) == str(safe_dir):
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o755,
+                st_file_attributes=0x400,
+                st_reparse_tag=0xA0000003,
+            )
+        return real_lstat(path_arg, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", _junction_parent_lstat)
+        assert qa_server.has_symlink_or_reparse_ancestor(nested_out) is True
+        with pytest.raises(ValueError, match="Unsafe symlink/reparse"):
+            qa_server.atomic_write_text(nested_out, "<h1>blocked</h1>")
+        with pytest.raises(ValueError, match="Unsafe symlink/reparse"):
+            qa_server.init_db(nested_db)
+
+    local_app = qa_server.create_app(tmp_path / "ok.db")
+    local_client = TestClient(local_app)
+    with monkeypatch.context() as m:
+        m.setattr(qa_server, "has_symlink_or_reparse_ancestor", lambda _p: True)
+        assert local_client.get("/").status_code == 500
+
+
+def test_cycle374_connect_junction_dns_rebinding_xsrf_ipv6_zone(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify _connect symlink/junction TOCTOU guard, loopback Host header validation, XSRF tokens, and IPv6 zone-ID scrubbing."""
+    from types import SimpleNamespace
+    import os
+    import stat
+    import pytest
+    from app import server as qa_server
+
+    # 1. XSRF / csrftoken & zone-tagged bracketed IPv6 scrubbing
+    scrubbed = qa_server._redact_public_ips(
+        "csrftoken=djSec11 X-XSRF-Token: axSec22 peer=[2001:4860:4860::8888%eth0] loop=[::1%lo]"
+    )
+    assert "djSec11" not in scrubbed
+    assert "axSec22" not in scrubbed
+    assert "2001:4860:4860::8888" not in scrubbed
+    assert "[REDACTED-IP]" in scrubbed
+    assert "[::1%lo]" in scrubbed
+
+    # 2. Loopback Host header DNS-rebinding defense helper
+    assert qa_server._is_trusted_loopback_host_header("127.0.0.1:8000") is True
+    assert qa_server._is_trusted_loopback_host_header("localhost:8000") is True
+    assert qa_server._is_trusted_loopback_host_header("[::1]:8000") is True
+    assert qa_server._is_trusted_loopback_host_header("evil.example:8000") is False
+    assert qa_server._is_trusted_loopback_host_header("user:pass@127.0.0.1") is False
+
+    # 3. _connect refuses mid-session NTFS junction/symlink ancestor
+    parent = tmp_path / "db_parent"
+    parent.mkdir()
+    db_file = parent / "bugs.sqlite"
+    qa_server.init_db(db_file)
+
+    real_lstat = os.lstat
+
+    def _junction_parent(p, *args, **kwargs):
+        if os.fspath(p) == str(parent):
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o755,
+                st_file_attributes=0x400,
+                st_reparse_tag=0xA0000003,
+            )
+        return real_lstat(p, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", _junction_parent)
+        with pytest.raises(ValueError, match="Unsafe symlink/reparse"):
+            qa_server._connect(db_file)
+
+
+def test_cycle_397_bare_zone_ipv6_apikey_junit_root_guard_template_oserror_and_report_nodeid(
+    app_server: str,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify bare %zone IPv6 + ApiKey redaction, S_ISLNK fallback, JUnit root check, template OSError handling, and redacted HTML report nodeids."""
+    import os
+    import stat
+    from types import SimpleNamespace
+    import httpx
+    import pytest
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+    import conftest as qa_conftest
+
+    # 1. Bare %zone IPv6 + Authorization: ApiKey + partial stat S_ISLNK fallback
+    raw = "bare=2001:4860:4860::8888%wlan0 local=fe80::1%eth0 hdr='Authorization: ApiKey keySecret991'"
+    cleaned = qa_server._redact_public_ips(raw)
+    assert qa_server._redact_public_ips(cleaned) == cleaned
+    assert "2001:4860:4860::8888" not in cleaned
+    assert "%wlan0" not in cleaned
+    assert "keySecret991" not in cleaned
+    assert "bare=[REDACTED-IP]" in cleaned
+    assert "local=fe80::1%eth0" in cleaned
+
+    sample = tmp_path / "stub.txt"
+    sample.write_text("ok", encoding="utf-8")
+    with monkeypatch.context() as m:
+        m.setattr(os.path, "islink", lambda _p: False)
+        m.setattr(os, "lstat", lambda _p: SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0))
+        assert qa_server.is_symlink_or_reparse(sample) is True
+        m.setattr(os, "lstat", lambda _p: SimpleNamespace(st_file_attributes=0))
+        assert qa_server.is_symlink_or_reparse(sample) is False
+
+    # 2. JUnit importer rejects non-JUnit XML root elements cleanly (HTTP 400)
+    bad_root_res = httpx.post(
+        f"{app_server}/api/import/junit",
+        json={"xml": "<html><body><script>alert(1)</script></body></html>"},
+        timeout=5.0,
+    )
+    assert bad_root_res.status_code == 400
+    assert "Unsupported JUnit root" in bad_root_res.json()["detail"]
+
+    # 3. Template read OSError returns HTTP 500 without leaking host paths
+    local_client = TestClient(qa_server.create_app(tmp_path / "tpl_err.sqlite"))
+    real_open = open
+    with monkeypatch.context() as m:
+        m.setattr(
+            "builtins.open",
+            lambda p, *a, **kw: (_ for _ in ()).throw(OSError("EACCES C:\\Users\\abdelrahman\\secret"))
+            if str(p).endswith("index.html")
+            else real_open(p, *a, **kw),
+        )
+        resp = local_client.get("/")
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "Unable to read UI template"
+
+    # 4. pytest_sessionfinish redacts parametrized test nodeids before writing report HTML
+    report_copy = tmp_path / "reports" / "report.html"
+    orig_results = list(qa_conftest._TEST_RESULTS)
+    try:
+        qa_conftest._TEST_RESULTS.clear()
+        qa_conftest._TEST_RESULTS.append(
+            {
+                "nodeid": "tests/test_api.py::test_net[203.0.113.55-Bearer tokSecret77]",
+                "outcome": "PASSED",
+                "duration": 0.01,
+                "detail": "",
+            }
+        )
+        with monkeypatch.context() as m:
+            m.setattr(qa_conftest, "atomic_write_text", lambda _p, doc, encoding="utf-8": report_copy.parent.mkdir(parents=True, exist_ok=True) or report_copy.write_text(doc, encoding=encoding))
+            qa_conftest.pytest_sessionfinish(None, 0)
+        rendered = report_copy.read_text(encoding="utf-8")
+        assert "203.0.113.55" not in rendered
+        assert "tokSecret77" not in rendered
+        assert "[REDACTED-IP]" in rendered
+    finally:
+        qa_conftest._TEST_RESULTS.clear()
+        qa_conftest._TEST_RESULTS.extend(orig_results)
+
+
+def test_cycle_421_apikey_bulk_string_ids_atomic_toctou_and_bounded_template(
+    app_server: str,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify standalone ApiKey/Api-Key (--api-key separation), coerced negative/zero bulk ID 422 guard, atomic ancestor TOCTOU, and template size/S_ISREG guard."""
+    import stat
+    from types import SimpleNamespace
+    import httpx
+    import pytest
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    # 1. Standalone ApiKey/Api-Key + --api-key separation + idempotence + prose safety
+    raw = (
+        "standalone ApiKey standAlone~Key12345 "
+        "hdr Api-Key Proxy~Secret_99 "
+        "token=ApiKey Secret~Key_1234 "
+        "--api-key cliSecret99 "
+        "note=the apikey is missing"
+    )
+    cleaned = qa_server._redact_public_ips(raw)
+    assert qa_server._redact_public_ips(cleaned) == cleaned
+    for leak in ("standAlone~Key12345", "Proxy~Secret_99", "Secret~Key_1234", "cliSecret99"):
+        assert leak not in cleaned
+    assert "token=ApiKey [REDACTED-SECRET]" in cleaned
+    assert "--api-key [REDACTED-SECRET]" in cleaned
+    assert "the apikey is missing" in cleaned
+
+    # 2. Bulk action must reject coerced string <= 0 IDs ('-5', '0') with 422 without mutating valid IDs
+    created = httpx.post(
+        f"{app_server}/api/bugs",
+        json={"title": "Keep open on invalid bulk", "severity": "high"},
+        timeout=5.0,
+    )
+    assert created.status_code == 201
+    bug_id = created.json()["id"]
+    for bad_ids in ([str(-5), bug_id], ["0", bug_id]):
+        bad_bulk = httpx.post(
+            f"{app_server}/api/bugs/bulk",
+            json={"action": "resolve", "ids": bad_ids},
+            timeout=5.0,
+        )
+        assert bad_bulk.status_code == 422
+    still_open = httpx.get(f"{app_server}/api/bugs/{bug_id}", timeout=5.0)
+    assert still_open.status_code == 200
+    assert still_open.json()["status"] == "open"
+
+    # 3. atomic_write_text catches pre-os.replace ancestor TOCTOU swap
+    out_file = tmp_path / "toctou.txt"
+    calls = {"n": 0}
+    real_has_anc = qa_server.has_symlink_or_reparse_ancestor
+
+    def _toctou_anc(p):
+        calls["n"] += 1
+        if str(p).endswith("toctou.txt") and calls["n"] >= 2:
+            return True
+        return real_has_anc(p)
+
+    with monkeypatch.context() as m:
+        m.setattr(qa_server, "has_symlink_or_reparse_ancestor", _toctou_anc)
+        with pytest.raises(ValueError, match="Unsafe symlink/reparse target"):
+            qa_server.atomic_write_text(out_file, "blocked")
+    assert not out_file.exists()
+
+    # 4. Template route rejects FIFO / oversized HTML cleanly (HTTP 500)
+    local_client = TestClient(qa_server.create_app(tmp_path / "tpl_bounds.sqlite"))
+    orig_stat = qa_server.Path.stat
+    with monkeypatch.context() as m:
+        m.setattr(qa_server, "_MAX_TEMPLATE_BYTES", 8)
+        assert local_client.get("/").status_code == 500
+    with monkeypatch.context() as m:
+        m.setattr(
+            qa_server.Path,
+            "stat",
+            lambda self: SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=0)
+            if self.name == "index.html"
+            else orig_stat(self),
+        )
+        assert local_client.get("/").status_code == 500
+
+
+def test_cycle_447_hyphen_prose_cli_flags_fail_closed_toctou_and_template_lstat(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify hyphen-prose preservation, single/double CLI flags, fail-closed lstat, dev/ino TOCTOU parity, and index() lstat guard."""
+    import errno
+    import os
+    import stat
+    from types import SimpleNamespace
+    import pytest
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    # 1. Hyphen-prose preservation + hyphenated nodeid token scrub + single/double CLI flags + idempotence
+    prose_and_flags = (
+        "non-bearer header; non-bearer check-up; non-secret value; post-token summary; pre-auth check; "
+        "node[foo-Bearer tokNode88] -api-key cliSingle99 -token singleTok88 --secret dblSec77 Bearer tokReal_123"
+    )
+    scrubbed = qa_server._redact_public_ips(prose_and_flags)
+    assert qa_server._redact_public_ips(scrubbed) == scrubbed
+    assert "non-bearer header" in scrubbed
+    assert "non-bearer check-up" in scrubbed
+    assert "non-secret value" in scrubbed
+    assert "post-token summary" in scrubbed
+    assert "pre-auth check" in scrubbed
+    for secret in ("tokNode88", "cliSingle99", "singleTok88", "dblSec77", "tokReal_123"):
+        assert secret not in scrubbed
+    assert "node[foo-Bearer [REDACTED-SECRET]]" in scrubbed
+    assert "-api-key [REDACTED-SECRET]" in scrubbed
+    assert "-token [REDACTED-SECRET]" in scrubbed
+    assert "--secret [REDACTED-SECRET]" in scrubbed
+    assert "Bearer [REDACTED-SECRET]" in scrubbed
+
+    # 2. Fail-closed symlink/reparse checks on invalid inputs & non-ENOENT OSErrors
+    for bad_path in (None, 123, "", "   ", "bad\x00db"):
+        assert qa_server.is_symlink_or_reparse(bad_path) is True
+        assert qa_server.has_symlink_or_reparse_ancestor(bad_path) is True
+
+    sample_file = tmp_path / "safe_notes.txt"
+    sample_file.write_text("qa notes", encoding="utf-8")
+
+    with monkeypatch.context() as m:
+        m.setattr(os.path, "islink", lambda _p: False)
+        m.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+        assert qa_server.is_symlink_or_reparse(sample_file) is True
+        m.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(OSError(errno.ELOOP, "loop")))
+        assert qa_server.is_symlink_or_reparse(sample_file) is True
+        m.setattr(os, "lstat", lambda _p: (_ for _ in ()).throw(FileNotFoundError("missing")))
+        assert qa_server.is_symlink_or_reparse(sample_file) is False
+
+    # 3. read_safe_text_file lstat regular-file gate + fstat dev/ino TOCTOU parity + fd size guard
+    with monkeypatch.context() as m:
+        m.setattr(qa_server, "is_symlink_or_reparse", lambda _p: False)
+        m.setattr(qa_server, "has_symlink_or_reparse_ancestor", lambda _p: False)
+        m.setattr(
+            qa_server.os,
+            "lstat",
+            lambda _p: SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=8, st_dev=1, st_ino=100),
+        )
+        with pytest.raises(ValueError, match="regular file"):
+            qa_server.read_safe_text_file(sample_file)
+
+        m.setattr(
+            qa_server.os,
+            "lstat",
+            lambda _p: SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=8, st_dev=1, st_ino=100),
+        )
+        m.setattr(
+            qa_server.os,
+            "fstat",
+            lambda _fd: SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=8, st_dev=1, st_ino=200),
+        )
+        with pytest.raises(ValueError, match="TOCTOU mismatch"):
+            qa_server.read_safe_text_file(sample_file)
+
+        m.setattr(
+            qa_server.os,
+            "fstat",
+            lambda _fd: SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=9999999, st_dev=1, st_ino=100),
+        )
+        with pytest.raises(ValueError, match="byte limit"):
+            qa_server.read_safe_text_file(sample_file, max_bytes=1024)
+
+    # 4. index() refuses template when os.lstat reports a non-regular file (FIFO)
+    local_client = TestClient(qa_server.create_app(tmp_path / "tpl_lstat.sqlite"))
+    real_lstat = qa_server.os.lstat
+    with monkeypatch.context() as m:
+        m.setattr(qa_server, "is_symlink_or_reparse", lambda _p: False)
+        m.setattr(qa_server, "has_symlink_or_reparse_ancestor", lambda _p: False)
+        m.setattr(
+            qa_server.os,
+            "lstat",
+            lambda p, *a, **kw: SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=0)
+            if str(p).endswith("index.html")
+            else real_lstat(p, *a, **kw),
+        )
+        assert local_client.get("/").status_code == 500
+
+
+def test_cycle_477_hyphen_prose_kv_and_empty_patch_422(tmp_path: Path, monkeypatch) -> None:
+    """Verify basic check-up/non-secret=keepme preservation and HTTP 422 on empty PATCH /api/bugs/{bug_id}."""
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    sample = (
+        "non-secret=keepme non-token=safe non-password=keep non-auth=keep "
+        "basic check-up complete token pre-flight passed api-key read-only mode "
+        "node[foo-Bearer tokNode88] Basic Secret-Auth99 Api-Key ab_cd12 "
+        "app-token=\"HyphenTok88\" helper-203.0.113.77-token=secretVal99.cmd secret=RealPass12"
+    )
+    cleaned = qa_server._redact_public_ips(sample)
+    assert qa_server._redact_public_ips(cleaned) == cleaned
+    for kept in (
+        "non-secret=keepme",
+        "non-token=safe",
+        "non-password=keep",
+        "non-auth=keep",
+        "basic check-up complete",
+        "token pre-flight passed",
+        "api-key read-only mode",
+    ):
+        assert kept in cleaned
+    for leak in ("tokNode88", "Secret-Auth99", "ab_cd12", "HyphenTok88", "secretVal99", "RealPass12", "203.0.113.77"):
+        assert leak not in cleaned
+    assert "node[foo-Bearer [REDACTED-SECRET]]" in cleaned
+    assert 'app-token="[REDACTED-SECRET]"' in cleaned
+    assert "helper-[REDACTED-IP]-token=[REDACTED-SECRET]" in cleaned
+    assert "secret=[REDACTED-SECRET]" in cleaned
+
+    client = TestClient(qa_server.create_app(tmp_path / "patch_empty.sqlite"))
+    created = client.post("/api/bugs", json={"title": "Empty patch guard", "severity": "medium"})
+    assert created.status_code == 201
+    bug_id = created.json()["id"]
+
+    empty_patch = client.patch(f"/api/bugs/{bug_id}", json={})
+    assert empty_patch.status_code == 422
+    assert "At least one field" in str(empty_patch.json()["detail"])
+
+    import pytest
+    with pytest.raises(ValueError, match="byte limit"):
+        qa_server.parse_junit_failures("<testsuite>" + ("a" * 1_000_050) + "</testsuite>")
+    with pytest.raises(ValueError, match="Malformed JUnit XML:"):
+        qa_server.parse_junit_failures("<testsuite><broken>")
+    with monkeypatch.context() as m:
+        m.setattr(
+            qa_server.ET,
+            "fromstring",
+            lambda _s: (_ for _ in ()).throw(qa_server.ET.ParseError("bad token=Secret99 at 203.0.113.88")),
+        )
+        with pytest.raises(ValueError, match=r"\[REDACTED-SECRET\].*\[REDACTED-IP\]"):
+            qa_server.parse_junit_failures("<testsuite/>")
+
+    fetched = client.get(f"/api/bugs/{bug_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["title"] == "Empty patch guard"
+
+
+def test_cycle_499_namespaced_junit_index_toctou_and_combined_exports(tmp_path: Path, monkeypatch) -> None:
+    """Verify namespaced JUnit XML import, index() fstat TOCTOU refusal, and combined filter exports."""
+    import stat
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    namespaced_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuites xmlns="https://ci.example.org/junit">
+  <testsuite name="auth-suite" tests="3">
+    <testcase classname="tests.auth.LoginTests" name="test_pass" />
+    <testcase classname="tests.auth.LoginTests" name="test_fail">
+      <failure message="Token Bearer nsSecret99 rejected from 203.0.113.55">trace</failure>
+    </testcase>
+    <testcase classname="tests.auth.LoginTests" name="test_err">
+      <error type="RuntimeError">DB timeout on 198.51.100.42</error>
+    </testcase>
+  </testsuite>
+</testsuites>"""
+
+    client = TestClient(qa_server.create_app(tmp_path / "junit_ns.sqlite"))
+    res = client.post("/api/import/junit", json={"xml": namespaced_xml})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["imported"] == 2
+    titles = [b["title"] for b in body["bugs"]]
+    severities = [b["severity"] for b in body["bugs"]]
+    assert severities == ["medium", "high"]
+    assert any("[JUnit] LoginTests::test_fail: Token Bearer [REDACTED-SECRET] rejected from [REDACTED-IP]" == t for t in titles)
+    assert any("[JUnit] LoginTests::test_err: DB timeout on [REDACTED-IP]" == t for t in titles)
+    for secret in ("nsSecret99", "203.0.113.55", "198.51.100.42"):
+        assert all(secret not in t for t in titles)
+
+    # Combined status + severity + q filter on JSON and SARIF exports
+    exp_json = client.get("/api/bugs/export.json?status=open&severity=high&q=LoginTests")
+    assert exp_json.status_code == 200
+    jdata = exp_json.json()
+    assert jdata["summary"]["total"] == 1
+    assert jdata["bugs"][0]["severity"] == "high"
+
+    exp_sarif = client.get("/api/bugs/export.sarif?status=open&severity=high&q=LoginTests")
+    assert exp_sarif.status_code == 200
+    assert len(exp_sarif.json()["runs"][0]["results"]) == 1
+
+    # index() delegates to read_safe_text_file and refuses fstat (st_dev, st_ino) TOCTOU swap
+    real_lstat = qa_server.os.lstat
+    real_stat = qa_server.Path.stat
+    with monkeypatch.context() as m:
+        m.setattr(qa_server, "is_symlink_or_reparse", lambda _p: False)
+        m.setattr(qa_server, "has_symlink_or_reparse_ancestor", lambda _p: False)
+        m.setattr(
+            qa_server.os,
+            "lstat",
+            lambda p, *a, **kw: SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=128, st_dev=1, st_ino=101)
+            if str(p).endswith("index.html")
+            else real_lstat(p, *a, **kw),
+        )
+        m.setattr(
+            qa_server.Path,
+            "stat",
+            lambda self, *a, **kw: SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=128, st_dev=1, st_ino=101)
+            if str(self).endswith("index.html")
+            else real_stat(self, *a, **kw),
+        )
+        m.setattr(
+            qa_server.os,
+            "fstat",
+            lambda _fd: SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=128, st_dev=1, st_ino=999),
+        )
+        resp_toctou = client.get("/")
+        assert resp_toctou.status_code == 500
+        assert "TOCTOU mismatch" in resp_toctou.json()["detail"]
+
+
+def test_cycle_516_kv_ampersand_host_port_junit_blank_name_and_sarif_locations(tmp_path: Path) -> None:
+    """Verify URL '&' survival after KV redaction, Host port bounds, blank JUnit name fallback, and SARIF locations."""
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    raw_url = "https://203.0.113.45/api?token=secTok99&next=ok&api_key=kVal88&format=json"
+    cleaned = qa_server._redact_public_ips(raw_url)
+    assert "secTok99" not in cleaned
+    assert "kVal88" not in cleaned
+    assert "203.0.113.45" not in cleaned
+    assert "token=[REDACTED-SECRET]&next=ok" in cleaned
+    assert "api_key=[REDACTED-SECRET]&format=json" in cleaned
+    assert qa_server._redact_public_ips(cleaned) == cleaned
+
+    assert qa_server._is_trusted_loopback_host_header("127.0.0.1:8000") is True
+    assert qa_server._is_trusted_loopback_host_header("127.0.0.1:99999") is False
+    assert qa_server._is_trusted_loopback_host_header("localhost:0") is False
+
+    items = qa_server.parse_junit_failures(
+        '<testsuite><testcase name="   "><failure message="Failed on 203.0.113.11"/></testcase></testsuite>'
+    )
+    assert len(items) == 1
+    assert items[0]["title"] == "[JUnit] unnamed_test: Failed on [REDACTED-IP]"
+
+    client = TestClient(qa_server.create_app(tmp_path / "sarif_loc.sqlite"))
+    created = client.post("/api/bugs", json={"title": "Check SARIF location on 198.51.100.7", "severity": "high"})
+    assert created.status_code == 201
+    sarif = client.get("/api/bugs/export.sarif").json()
+    run_obj = sarif["runs"][0]
+    assert run_obj["tool"]["driver"]["rules"][0]["fullDescription"]["text"]
+    assert run_obj["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "qa-tracker/bugs"
+    assert "198.51.100.7" not in run_obj["results"][0]["message"]["text"]
 

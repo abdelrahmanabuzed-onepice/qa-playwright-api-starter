@@ -15,7 +15,8 @@
     input, select, button { padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f1f5f9; font-size: 14px; min-width: 0; }
     input { flex: 1; }
     button { background: #4f46e5; border-color: #4f46e5; cursor: pointer; font-weight: 600; }
-    button:hover { background: #6366f1; }
+    button:hover:not(:disabled) { background: #6366f1; }
+    button:disabled { opacity: 0.6; cursor: wait; }
     .controls { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 14px 0; flex-wrap: wrap; }
     .filters { display: flex; gap: 8px; flex-wrap: wrap; }
     .filters button.active { background: #0ea5e9; border-color: #0ea5e9; color: #0f172a; }
@@ -44,7 +45,7 @@
       .wrap { padding: 16px; }
       form { flex-direction: column; }
       .controls { flex-direction: column; align-items: stretch; }
-      .search-box { width: 100%; }
+      .search-box, #severity-filter { width: 100%; }
       li { flex-direction: column; align-items: flex-start; }
       .actions { width: 100%; justify-content: flex-end; }
     }
@@ -74,11 +75,18 @@
         <button type="button" class="filter-btn" data-filter="resolved">Resolved</button>
       </div>
       <input id="bug-search" class="search-box" type="search" placeholder="Search bugs..." aria-label="Search bugs" />
+      <select id="severity-filter" aria-label="Filter by severity">
+        <option value="all" selected>All Severities</option>
+        <option value="critical">critical</option>
+        <option value="high">high</option>
+        <option value="medium">medium</option>
+        <option value="low">low</option>
+      </select>
       <div class="export-links" aria-label="Export Reports">
-        <a class="export-link" href="/api/bugs/export.csv?bom=true">Export CSV</a>
-        <a class="export-link" href="/api/bugs/export.md">Export MD</a>
-        <a class="export-link" href="/api/bugs/export.sarif">Export SARIF</a>
-        <a class="export-link" href="/api/bugs/export.json">Export JSON</a>
+        <a id="export-csv" class="export-link" data-base="/api/bugs/export.csv" data-bom="true" href="/api/bugs/export.csv?bom=true">Export CSV</a>
+        <a id="export-md" class="export-link" data-base="/api/bugs/export.md" href="/api/bugs/export.md">Export MD</a>
+        <a id="export-sarif" class="export-link" data-base="/api/bugs/export.sarif" href="/api/bugs/export.sarif">Export SARIF</a>
+        <a id="export-json" class="export-link" data-base="/api/bugs/export.json" href="/api/bugs/export.json">Export JSON</a>
       </div>
     </div>
     <div id="empty-state" class="empty">No bugs logged yet.</div>
@@ -86,6 +94,7 @@
   </div>
   <script>
     let currentFilter = 'all';
+    let currentSeverity = 'all';
     let currentQuery = '';
     let activeLoadController = null;
 
@@ -96,11 +105,25 @@
       el.style.display = 'block';
     }
 
+    function syncExportLinks() {
+      document.querySelectorAll('.export-link[data-base]').forEach(link => {
+        const params = new URLSearchParams();
+        if (link.dataset.bom === 'true') params.set('bom', 'true');
+        if (currentFilter !== 'all') params.set('status', currentFilter);
+        if (currentSeverity !== 'all') params.set('severity', currentSeverity);
+        if (currentQuery) params.set('q', currentQuery);
+        const qs = params.toString();
+        link.href = link.dataset.base + (qs ? '?' + qs : '');
+      });
+    }
+
     async function loadBugs() {
+      syncExportLinks();
       if (activeLoadController) activeLoadController.abort();
       activeLoadController = new AbortController();
       const params = new URLSearchParams();
       if (currentFilter !== 'all') params.set('status', currentFilter);
+      if (currentSeverity !== 'all') params.set('severity', currentSeverity);
       if (currentQuery) params.set('q', currentQuery);
       const qs = params.toString();
       let res;
@@ -115,6 +138,7 @@
         showError('Failed to load bugs (HTTP ' + res.status + ')');
         return;
       }
+      showError('');
       const items = await res.json();
       const list = document.getElementById('bug-list');
       const empty = document.getElementById('empty-state');
@@ -143,17 +167,25 @@
         toggleBtn.className = 'btn-sec toggle-btn';
         toggleBtn.textContent = item.status === 'open' ? 'Resolve' : 'Reopen';
         toggleBtn.onclick = async () => {
-          const next = item.status === 'open' ? 'resolved' : 'open';
-          const res = await fetch('/api/bugs/' + item.id, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: next })
-          });
-          if (!res.ok) {
-            showError('Failed to update bug (HTTP ' + res.status + ')');
-            return;
+          showError('');
+          toggleBtn.disabled = true;
+          try {
+            const next = item.status === 'open' ? 'resolved' : 'open';
+            const res = await fetch('/api/bugs/' + item.id, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: next })
+            });
+            if (!res.ok) {
+              showError('Failed to update bug (HTTP ' + res.status + ')');
+              return;
+            }
+            await loadBugs();
+          } catch (_err) {
+            showError('Network error while updating bug.');
+          } finally {
+            toggleBtn.disabled = false;
           }
-          await loadBugs();
         };
 
         const delBtn = document.createElement('button');
@@ -161,12 +193,20 @@
         delBtn.className = 'btn-del delete-btn';
         delBtn.textContent = 'Delete';
         delBtn.onclick = async () => {
-          const res = await fetch('/api/bugs/' + item.id, { method: 'DELETE' });
-          if (!res.ok) {
-            showError('Failed to delete bug (HTTP ' + res.status + ')');
-            return;
+          showError('');
+          delBtn.disabled = true;
+          try {
+            const res = await fetch('/api/bugs/' + item.id, { method: 'DELETE' });
+            if (!res.ok) {
+              showError('Failed to delete bug (HTTP ' + res.status + ')');
+              return;
+            }
+            await loadBugs();
+          } catch (_err) {
+            showError('Network error while deleting bug.');
+          } finally {
+            delBtn.disabled = false;
           }
-          await loadBugs();
         };
 
         actions.append(toggleBtn, delBtn);
@@ -188,23 +228,35 @@
       showError('');
       const titleInput = document.getElementById('bug-title');
       const severityInput = document.getElementById('bug-severity');
+      const addBtn = document.getElementById('add-bug-btn');
       const title = titleInput.value.trim();
       if (!title) {
         showError('Bug title is required.');
         return;
       }
-      const res = await fetch('/api/bugs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, severity: severityInput.value })
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        showError(err.detail ? JSON.stringify(err.detail) : 'Failed to create bug');
-        return;
+      addBtn.disabled = true;
+      try {
+        const res = await fetch('/api/bugs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, severity: severityInput.value })
+        });
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const err = await res.json();
+            if (err && err.detail) detail = typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail);
+          } catch (_e) {}
+          showError(detail || 'Failed to create bug (HTTP ' + res.status + ')');
+          return;
+        }
+        titleInput.value = '';
+        await loadBugs();
+      } catch (_err) {
+        showError('Network error while creating bug.');
+      } finally {
+        addBtn.disabled = false;
       }
-      titleInput.value = '';
-      await loadBugs();
     });
 
     document.querySelectorAll('.filter-btn').forEach(btn => {
@@ -214,6 +266,11 @@
         currentFilter = btn.dataset.filter;
         await loadBugs();
       });
+    });
+
+    document.getElementById('severity-filter').addEventListener('change', async (e) => {
+      currentSeverity = e.target.value;
+      await loadBugs();
     });
 
     document.getElementById('bug-search').addEventListener('input', async (e) => {
