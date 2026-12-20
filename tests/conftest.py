@@ -1,6 +1,7 @@
 """Shared pytest fixtures: ephemeral localhost FastAPI server + standalone HTML report hook."""
 
 import html
+import os
 import socket
 import threading
 import time
@@ -44,7 +45,17 @@ def pytest_runtest_makereport(item, call):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    report_path = Path(__file__).resolve().parent.parent / "reports" / "report.html"
+    raw_report_env = (os.environ.get("QA_REPORT_PATH") or "").strip()
+    if raw_report_env.lower() == "none":
+        return
+    if session is not None and getattr(getattr(session, "config", None), "option", None) is not None:
+        if getattr(session.config.option, "collectonly", False):
+            return
+    report_path = (
+        Path(raw_report_env)
+        if raw_report_env
+        else Path(__file__).resolve().parent.parent / "reports" / "report.html"
+    )
     report_path.parent.mkdir(parents=True, exist_ok=True)
 
     total = len(_TEST_RESULTS)

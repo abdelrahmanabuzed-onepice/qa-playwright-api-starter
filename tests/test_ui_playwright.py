@@ -1,8 +1,28 @@
 """End-to-end browser UI tests using Playwright Chromium against the live local app."""
 
+import os
+from typing import Optional
 import pytest
 
-sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+_PLAYWRIGHT_IMPORT_ERR: Optional[BaseException] = None
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError as exc:  # pragma: no cover - verified on Playwright-less Python
+    sync_playwright = None  # type: ignore[assignment]
+    _PLAYWRIGHT_IMPORT_ERR = exc
+
+pytestmark = pytest.mark.e2e
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_playwright_installed():
+    if sync_playwright is None:
+        if os.environ.get("QA_ALLOW_SKIP_E2E") == "1":
+            pytest.skip(f"Playwright unavailable (QA_ALLOW_SKIP_E2E=1): {_PLAYWRIGHT_IMPORT_ERR}")
+        raise RuntimeError(
+            "Playwright is required for E2E UI tests. Run `playwright install chromium` "
+            "or filter unit/API tests with `-m \"not e2e\"`."
+        )
 
 
 def test_ui_create_persists_across_reload(app_server: str):
@@ -203,5 +223,40 @@ def test_ui_severity_filter_export_links_and_error_recovery(app_server: str):
         # Reset severity filter back to all
         page.select_option("#severity-filter", "all")
         page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 2")
+        browser.close()
+
+
+def test_ui_pagination_controls_and_stats_error_visibility(app_server: str):
+    import httpx
+
+    for i in range(55):
+        res = httpx.post(
+            f"{app_server}/api/bugs",
+            json={"title": f"Paginated bug {i + 1:02d}", "severity": "medium"},
+            timeout=5.0,
+        )
+        assert res.status_code == 201
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.goto(app_server, wait_until="networkidle")
+
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 50")
+        assert "Page 1" in page.locator("#page-info").inner_text()
+        assert page.locator("#prev-page-btn").is_disabled()
+        assert not page.locator("#next-page-btn").is_disabled()
+
+        page.click("#next-page-btn")
+        page.wait_for_function("() => document.querySelectorAll('#bug-list li').length === 5")
+        assert "Page 2" in page.locator("#page-info").inner_text()
+        assert not page.locator("#prev-page-btn").is_disabled()
+        assert page.locator("#next-page-btn").is_disabled()
+
+        # Simulate /api/stats returning HTTP 500 -> error banner surfaces instead of silent failure
+        page.route("**/api/stats", lambda route: route.fulfill(status=500, body="stats failure"))
+        page.click("#prev-page-btn")
+        page.locator("#error-banner").wait_for(state="visible", timeout=5000)
+        assert "Failed to load statistics (HTTP 500)" in page.locator("#error-banner").inner_text()
         browser.close()
 

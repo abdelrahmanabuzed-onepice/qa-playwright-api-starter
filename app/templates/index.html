@@ -39,6 +39,10 @@
     .export-link { color: #e2e8f0; text-decoration: none; font-size: 13px; font-weight: 600; padding: 6px 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; }
     .export-link:hover, .export-link:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
     .empty { color: #94a3b8; font-style: italic; padding: 12px 0; }
+    .pagination { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: #94a3b8; }
+    .page-btn { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; padding: 5px 12px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 12px; }
+    .page-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .page-btn:not(:disabled):hover { border-color: #38bdf8; color: #38bdf8; }
     @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
     @media (max-width: 640px) {
       body { padding: 12px; }
@@ -91,12 +95,20 @@
     </div>
     <div id="empty-state" class="empty">No bugs logged yet.</div>
     <ul id="bug-list"></ul>
+    <div id="pagination-bar" class="pagination" aria-label="Pagination">
+      <button id="prev-page-btn" class="page-btn" type="button" disabled>Prev</button>
+      <span id="page-info">Page 1</span>
+      <button id="next-page-btn" class="page-btn" type="button" disabled>Next</button>
+    </div>
   </div>
   <script>
     let currentFilter = 'all';
     let currentSeverity = 'all';
     let currentQuery = '';
+    let currentPage = 0;
+    const pageSize = 50;
     let activeLoadController = null;
+    let searchDebounceTimer = null;
 
     function showError(msg) {
       const el = document.getElementById('error-banner');
@@ -121,14 +133,17 @@
       syncExportLinks();
       if (activeLoadController) activeLoadController.abort();
       activeLoadController = new AbortController();
+      const loadSignal = activeLoadController.signal;
       const params = new URLSearchParams();
       if (currentFilter !== 'all') params.set('status', currentFilter);
       if (currentSeverity !== 'all') params.set('severity', currentSeverity);
       if (currentQuery) params.set('q', currentQuery);
+      params.set('limit', String(pageSize + 1));
+      params.set('offset', String(currentPage * pageSize));
       const qs = params.toString();
       let res;
       try {
-        res = await fetch('/api/bugs' + (qs ? '?' + qs : ''), { signal: activeLoadController.signal });
+        res = await fetch('/api/bugs' + (qs ? '?' + qs : ''), { signal: loadSignal });
       } catch (err) {
         if (err && err.name === 'AbortError') return;
         showError('Network error while loading bugs.');
@@ -138,8 +153,17 @@
         showError('Failed to load bugs (HTTP ' + res.status + ')');
         return;
       }
+      const rawItems = await res.json();
+      if (loadSignal.aborted) return;
       showError('');
-      const items = await res.json();
+      const hasNext = rawItems.length > pageSize;
+      const items = hasNext ? rawItems.slice(0, pageSize) : rawItems;
+      const prevBtn = document.getElementById('prev-page-btn');
+      const nextBtn = document.getElementById('next-page-btn');
+      const pageInfo = document.getElementById('page-info');
+      if (prevBtn) prevBtn.disabled = currentPage <= 0;
+      if (nextBtn) nextBtn.disabled = !hasNext;
+      if (pageInfo) pageInfo.textContent = 'Page ' + (currentPage + 1);
       const list = document.getElementById('bug-list');
       const empty = document.getElementById('empty-state');
       list.innerHTML = '';
@@ -214,13 +238,20 @@
         list.appendChild(li);
       }
       try {
-        const sRes = await fetch('/api/stats');
-        if (sRes.ok) {
-          const st = await sRes.json();
-          const pill = document.getElementById('stats-summary');
-          if (pill) pill.textContent = `Open: ${st.open} | Resolved: ${st.resolved} | Total: ${st.total}`;
+        const sRes = await fetch('/api/stats', { signal: loadSignal });
+        if (loadSignal.aborted) return;
+        if (!sRes.ok) {
+          showError('Failed to load statistics (HTTP ' + sRes.status + ')');
+          return;
         }
-      } catch (_e) {}
+        const st = await sRes.json();
+        if (loadSignal.aborted) return;
+        const pill = document.getElementById('stats-summary');
+        if (pill) pill.textContent = `Open: ${st.open} | Resolved: ${st.resolved} | Total: ${st.total}`;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showError('Network error while loading statistics.');
+      }
     }
 
     document.getElementById('bug-form').addEventListener('submit', async (e) => {
@@ -264,17 +295,33 @@
         document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         currentFilter = btn.dataset.filter;
+        currentPage = 0;
         await loadBugs();
       });
     });
 
     document.getElementById('severity-filter').addEventListener('change', async (e) => {
       currentSeverity = e.target.value;
+      currentPage = 0;
       await loadBugs();
     });
 
-    document.getElementById('bug-search').addEventListener('input', async (e) => {
+    document.getElementById('bug-search').addEventListener('input', (e) => {
       currentQuery = e.target.value.trim();
+      currentPage = 0;
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => { loadBugs(); }, 180);
+    });
+
+    document.getElementById('prev-page-btn').addEventListener('click', async () => {
+      if (currentPage > 0) {
+        currentPage -= 1;
+        await loadBugs();
+      }
+    });
+
+    document.getElementById('next-page-btn').addEventListener('click', async () => {
+      currentPage += 1;
       await loadBugs();
     });
 

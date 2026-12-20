@@ -183,7 +183,7 @@ def test_reopen_resolved_bug_and_special_characters(app_server: str):
         json={"title": "XSS &amp; payload <script>alert(1)</script>", "severity": "high"},
         timeout=5.0,
     ).json()
-    assert created["title"] == "XSS & payload <script>alert(1)</script>"
+    assert created["title"] == "XSS &amp; payload <script>alert(1)</script>"
 
     resolved = httpx.patch(
         f"{app_server}/api/bugs/{created['id']}", json={"status": "resolved"}, timeout=5.0
@@ -607,11 +607,11 @@ def test_bom_junit_xml_dotted_ipv4_oid_private_key_brackets_and_sarif_rules(app_
         assert "\n" not in res["message"]["text"]
 
 
-def test_cycle280_entity_nul_ctrl_guards_boolean_bulk_ids_and_json_path_redaction(app_server: str):
+def test_entity_control_chars_boolean_bulk_ids_and_json_path_redaction(app_server: str):
     import json
     from app import server as qa_server
 
-    # 1. Entity-encoded whitespace/control chars (&#10;&#13;) are stripped & rejected if empty, and &#10; is flattened
+    # 1. Entity-encoded whitespace/control chars (&#10;&#13;) are rejected if effectively blank, while &#10; is not mutated destructively
     ctrl_only = httpx.post(f"{app_server}/api/bugs", json={"title": "&#10;&#13;"}, timeout=5.0)
     assert ctrl_only.status_code == 422
 
@@ -619,7 +619,7 @@ def test_cycle280_entity_nul_ctrl_guards_boolean_bulk_ids_and_json_path_redactio
     assert lf_res.status_code == 201
     created = lf_res.json()
     assert "\n" not in created["title"]
-    assert created["title"] == "Line1 Line2"
+    assert created["title"] == "Line1&#10;Line2"
 
     # 2. PATCH rejects NUL bytes and control-only entities too
     patch_nul = httpx.patch(f"{app_server}/api/bugs/{created['id']}", json={"title": "Patch\x00Bad"}, timeout=5.0)
@@ -652,7 +652,7 @@ def test_cycle280_entity_nul_ctrl_guards_boolean_bulk_ids_and_json_path_redactio
     assert qa_server._redact_public_ips(once) == once
 
 
-def test_cycle304_query_at_bearer_paren_junit_safe_truncate_cr_csv_and_bulk_ids(app_server: str):
+def test_query_at_bearer_paren_junit_safe_truncate_cr_csv_and_bulk_ids(app_server: str):
     from app import server as qa_server
 
     raw = (
@@ -683,7 +683,7 @@ def test_cycle304_query_at_bearer_paren_junit_safe_truncate_cr_csv_and_bulk_ids(
     assert neg_bulk.status_code == 422
 
 
-def test_cycle326_safe_truncate_fragment_junit_testcase_cap_nul_query_symlink_db_and_atomic_report(
+def test_safe_truncate_fragment_junit_testcase_cap_nul_query_symlink_db_and_atomic_report(
     app_server: str, tmp_path: Path, monkeypatch
 ):
     import os
@@ -755,7 +755,7 @@ def test_cycle326_safe_truncate_fragment_junit_testcase_cap_nul_query_symlink_db
     assert local_client.get("/").status_code == 500
 
 
-def test_cycle352_nonnumeric_port_extended_secrets_ancestor_guards_and_template(
+def test_nonnumeric_port_extended_secrets_ancestor_guards_and_template(
     tmp_path: Path, monkeypatch
 ):
     import os
@@ -841,7 +841,7 @@ def test_cycle352_nonnumeric_port_extended_secrets_ancestor_guards_and_template(
         assert local_client.get("/").status_code == 500
 
 
-def test_cycle374_connect_junction_dns_rebinding_xsrf_ipv6_zone(
+def test_connect_junction_dns_rebinding_xsrf_ipv6_zone(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -892,7 +892,7 @@ def test_cycle374_connect_junction_dns_rebinding_xsrf_ipv6_zone(
             qa_server._connect(db_file)
 
 
-def test_cycle_397_bare_zone_ipv6_apikey_junit_root_guard_template_oserror_and_report_nodeid(
+def test_bare_zone_ipv6_apikey_junit_root_guard_template_oserror_and_report_nodeid(
     app_server: str,
     tmp_path: Path,
     monkeypatch,
@@ -974,7 +974,7 @@ def test_cycle_397_bare_zone_ipv6_apikey_junit_root_guard_template_oserror_and_r
         qa_conftest._TEST_RESULTS.extend(orig_results)
 
 
-def test_cycle_421_apikey_bulk_string_ids_atomic_toctou_and_bounded_template(
+def test_apikey_bulk_string_ids_atomic_toctou_and_bounded_template(
     app_server: str,
     tmp_path: Path,
     monkeypatch,
@@ -1056,7 +1056,7 @@ def test_cycle_421_apikey_bulk_string_ids_atomic_toctou_and_bounded_template(
         assert local_client.get("/").status_code == 500
 
 
-def test_cycle_447_hyphen_prose_cli_flags_fail_closed_toctou_and_template_lstat(
+def test_hyphen_prose_cli_flags_fail_closed_toctou_and_template_lstat(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1155,7 +1155,7 @@ def test_cycle_447_hyphen_prose_cli_flags_fail_closed_toctou_and_template_lstat(
         assert local_client.get("/").status_code == 500
 
 
-def test_cycle_477_hyphen_prose_kv_and_empty_patch_422(tmp_path: Path, monkeypatch) -> None:
+def test_hyphen_prose_kv_and_empty_patch_422(tmp_path: Path, monkeypatch) -> None:
     """Verify basic check-up/non-secret=keepme preservation and HTTP 422 on empty PATCH /api/bugs/{bug_id}."""
     from fastapi.testclient import TestClient
     from app import server as qa_server
@@ -1213,7 +1213,7 @@ def test_cycle_477_hyphen_prose_kv_and_empty_patch_422(tmp_path: Path, monkeypat
     assert fetched.json()["title"] == "Empty patch guard"
 
 
-def test_cycle_499_namespaced_junit_index_toctou_and_combined_exports(tmp_path: Path, monkeypatch) -> None:
+def test_namespaced_junit_index_toctou_and_combined_exports(tmp_path: Path, monkeypatch) -> None:
     """Verify namespaced JUnit XML import, index() fstat TOCTOU refusal, and combined filter exports."""
     import stat
     from types import SimpleNamespace
@@ -1287,7 +1287,7 @@ def test_cycle_499_namespaced_junit_index_toctou_and_combined_exports(tmp_path: 
         assert "TOCTOU mismatch" in resp_toctou.json()["detail"]
 
 
-def test_cycle_516_kv_ampersand_host_port_junit_blank_name_and_sarif_locations(tmp_path: Path) -> None:
+def test_kv_ampersand_host_port_junit_blank_name_and_sarif_locations(tmp_path: Path) -> None:
     """Verify URL '&' survival after KV redaction, Host port bounds, blank JUnit name fallback, and SARIF locations."""
     from fastapi.testclient import TestClient
     from app import server as qa_server
@@ -1319,4 +1319,110 @@ def test_cycle_516_kv_ampersand_host_port_junit_blank_name_and_sarif_locations(t
     assert run_obj["tool"]["driver"]["rules"][0]["fullDescription"]["text"]
     assert run_obj["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "qa-tracker/bugs"
     assert "198.51.100.7" not in run_obj["results"][0]["message"]["text"]
+
+
+def test_audit_remediations_redaction_before_limit_idempotent_entities_host_and_db_guards(
+    app_server: str,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify redaction before 120-char validation, idempotent literal HTML entities, HTTP/1.0 empty Host rejection, and _connect PRAGMA/redaction cleanup."""
+    import asyncio
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from app import server as qa_server
+
+    # 1. Long secret redacted BEFORE enforcing 120-char bug title limit -> 201 OK & redacted <=120
+    long_secret_title = "Crash on token=" + ("s" * 160)
+    res_secret = httpx.post(f"{app_server}/api/bugs", json={"title": long_secret_title, "severity": "high"}, timeout=5.0)
+    assert res_secret.status_code == 201
+    assert res_secret.json()["title"] == "Crash on token=[REDACTED-SECRET]"
+
+    # 2. Valid <=120-char title expanding via IP redaction stays <=120 so round-trip PATCH succeeds
+    ip_expand_title = ("A" * 100) + " 192.0.2.1 192.0.2.2"
+    res_expand = httpx.post(f"{app_server}/api/bugs", json={"title": ip_expand_title, "severity": "medium"}, timeout=5.0)
+    assert res_expand.status_code == 201
+    stored_title = res_expand.json()["title"]
+    assert len(stored_title) <= 120
+    assert "[REDACTED-IP]" in stored_title
+    res_roundtrip = httpx.patch(
+        f"{app_server}/api/bugs/{res_expand.json()['id']}",
+        json={"title": stored_title},
+        timeout=5.0,
+    )
+    assert res_roundtrip.status_code == 200
+
+    # 3. Literal HTML entities survive POST -> PATCH without destructive non-idempotent unescape
+    entity_title = "Footer renders literal &amp;copy; entity"
+    res_ent = httpx.post(f"{app_server}/api/bugs", json={"title": entity_title, "severity": "low"}, timeout=5.0)
+    assert res_ent.status_code == 201
+    assert res_ent.json()["title"] == entity_title
+    res_ent_patch = httpx.patch(
+        f"{app_server}/api/bugs/{res_ent.json()['id']}",
+        json={"title": res_ent.json()["title"]},
+        timeout=5.0,
+    )
+    assert res_ent_patch.status_code == 200
+    assert res_ent_patch.json()["title"] == entity_title
+
+    # 4. HTTP/1.0 missing Host header rejected (403) when non-testclient peer accesses loopback server
+    raw_app = qa_server.create_app(db_path=tmp_path / "host10.sqlite", bind_host="127.0.0.1")
+
+    async def _raw_http10_no_host() -> int:
+        captured = {}
+
+        async def _send(message):
+            if message["type"] == "http.response.start":
+                captured["status"] = message["status"]
+
+        async def _recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.0",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/health",
+            "raw_path": b"/health",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 54321),
+            "server": ("127.0.0.1", 8000),
+        }
+        await raw_app(scope, _recv, _send)
+        return int(captured["status"])
+
+    assert asyncio.run(_raw_http10_no_host()) == 403
+
+    # 5. _connect closes connection cleanly on PRAGMA failure & redacts user path in ValueError
+    closed_flag = {"closed": False}
+
+    class _BadConn:
+        row_factory = None
+
+        def execute(self, *_a, **_kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        def close(self):
+            closed_flag["closed"] = True
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qa_server.sqlite3, "connect", lambda *_a, **_kw: _BadConn())
+        try:
+            qa_server._connect(tmp_path / "locked.sqlite")
+            assert False, "Expected OperationalError"
+        except sqlite3.OperationalError:
+            pass
+    assert closed_flag["closed"] is True
+
+    # 6. create_app zero-arg default + mid-session symlink ValueError scrubbed 500 JSON
+    default_client = TestClient(qa_server.create_app(db_path=tmp_path / "default_chk.sqlite"))
+    with monkeypatch.context() as mp:
+        mp.setattr(qa_server, "is_symlink_or_reparse", lambda _p: True)
+        err_resp = default_client.get("/api/bugs")
+        assert err_resp.status_code == 500
+        assert "Unsafe symlink/reparse" in err_resp.json()["detail"]
+
 

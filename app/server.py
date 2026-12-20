@@ -27,7 +27,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 Severity = Literal["low", "medium", "high", "critical"]
 Status = Literal["open", "resolved"]
 
-_TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+_PKG_TEMPLATES = Path(__file__).resolve().parent / "templates"
+_TEMPLATES_DIR = _PKG_TEMPLATES if _PKG_TEMPLATES.is_dir() else (Path(__file__).resolve().parent.parent / "templates")
 _MAX_TEMPLATE_BYTES = 2 * 1024 * 1024
 _IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d|\.\d)")
 _BRACKETED_IPV6_RE = re.compile(r"\[([0-9A-Fa-f:.]{2,45})(?:%[A-Za-z0-9_.-]+)?\]")
@@ -160,19 +161,39 @@ def _sanitize_bug_title(value: str) -> str:
     return cleaned
 
 
+def _sanitize_and_redact_title(value: object) -> str:
+    """Redact IPs/secrets BEFORE enforcing the 120-char bug title limit cleanly without HTML mutation."""
+    if not isinstance(value, str):
+        raise ValueError("Title must be a string")
+    if "\x00" in value:
+        raise ValueError("Title cannot contain NUL bytes")
+    raw_cleaned = _CTRL_CHARS_RE.sub(" ", value).strip()
+    if not raw_cleaned or not html.unescape(raw_cleaned).strip():
+        raise ValueError("Title cannot be blank")
+    redacted = _CTRL_CHARS_RE.sub(" ", _redact_public_ips(raw_cleaned)).strip()
+    if not redacted or not html.unescape(redacted).strip():
+        raise ValueError("Title cannot be blank")
+    if len(redacted) > 120:
+        if len(raw_cleaned) <= 120:
+            redacted = _safe_truncate_redacted(redacted, 120)
+        else:
+            raise ValueError("Title should have at most 120 characters after redaction")
+    return redacted
+
+
 class BugCreate(BaseModel):
-    title: str = Field(..., min_length=1, max_length=120)
+    title: str = Field(..., min_length=1, max_length=4096)
     severity: Severity = "medium"
 
     @field_validator("title")
     @classmethod
     def strip_and_require_non_empty(cls, value: str) -> str:
-        return _sanitize_bug_title(value)
+        return _sanitize_and_redact_title(value)
 
 
 class BugUpdate(BaseModel):
     status: Optional[Status] = None
-    title: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=4096)
     severity: Optional[Severity] = None
 
     @field_validator("title")
@@ -180,7 +201,7 @@ class BugUpdate(BaseModel):
     def strip_optional_title(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
-        return _sanitize_bug_title(value)
+        return _sanitize_and_redact_title(value)
 
     @model_validator(mode="after")
     def require_any_field(self) -> "BugUpdate":
@@ -448,12 +469,15 @@ def _connect(db_path: Path) -> sqlite3.Connection:
         or is_symlink_or_reparse(db_path.parent)
         or has_symlink_or_reparse_ancestor(db_path)
     ):
-        raise ValueError(f"Unsafe symlink/reparse database path refused: {db_path}")
+        raise ValueError(f"Unsafe symlink/reparse database path refused: {_redact_public_ips(str(db_path))}")
     conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _safe_csv_cell(value: object) -> str:
@@ -537,6 +561,7 @@ def init_db(db_path: Path) -> None:
         raise ValueError(f"Unsafe symlink/reparse database path refused: {candidate}")
     conn = _connect(candidate)
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS bugs (
@@ -581,16 +606,23 @@ def _is_trusted_loopback_host_header(raw_host: str) -> bool:
     return _is_loopback_host(hostname)
 
 
-def create_app(db_path: Path, bind_host: str = "127.0.0.1") -> FastAPI:
+def create_app(
+    db_path: Path = Path("local_bugs.sqlite"),
+    bind_host: str = "127.0.0.1",
+) -> FastAPI:
     init_db(db_path)
     loopback_only = _is_loopback_host(bind_host)
     app = FastAPI(title="QA Bug Tracker API", version="1.1.0")
+
+    @app.exception_handler(ValueError)
+    async def handle_value_error(_request: Request, exc: ValueError):
+        return JSONResponse({"detail": _redact_public_ips(str(exc))}, status_code=500)
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
         if loopback_only and not (request.client and request.client.host == "testclient"):
             host_vals = request.headers.getlist("host")
-            if len(host_vals) > 1 or (host_vals and not _is_trusted_loopback_host_header(host_vals[0].strip())):
+            if len(host_vals) != 1 or not _is_trusted_loopback_host_header(host_vals[0].strip()):
                 return PlainTextResponse("Untrusted Host header", status_code=403)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -854,7 +886,7 @@ def create_app(db_path: Path, bind_host: str = "127.0.0.1") -> FastAPI:
     @app.post("/api/bugs", status_code=201)
     def create_bug(payload: BugCreate):
         try:
-            clean_title = _sanitize_bug_title(_redact_public_ips(html.unescape(payload.title)))
+            clean_title = _sanitize_and_redact_title(payload.title)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         conn = _connect(db_path)
@@ -881,7 +913,7 @@ def create_app(db_path: Path, bind_host: str = "127.0.0.1") -> FastAPI:
             params.append(payload.status)
         if payload.title is not None:
             try:
-                clean_title = _sanitize_bug_title(_redact_public_ips(html.unescape(payload.title)))
+                clean_title = _sanitize_and_redact_title(payload.title)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             updates.append("title = ?")
