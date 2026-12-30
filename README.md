@@ -5,6 +5,9 @@
 [![Playwright](https://img.shields.io/badge/Playwright-Chromium_E2E-2EAD33.svg?logo=playwright&logoColor=white)](https://playwright.dev/python/)
 [![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF.svg?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![3-in-1 Starter Kit](https://img.shields.io/badge/Gumroad-3--in--1_Starter_Bundle_%2424-ff90e8?logo=gumroad&logoColor=black)](https://abuzed17.gumroad.com/l/fastapi-obsidian-hud-playwright-qa-starter-bundle)
+
+> **3-in-1 Commercial Starter Bundle:** Get `QA Playwright & API Starter` + `NetSentinel Command` + `LocalAI Bench Studio` packaged with commercial license & quickstart on **[Gumroad](https://abuzed17.gumroad.com/l/fastapi-obsidian-hud-playwright-qa-starter-bundle)**.
 
 A self-contained, portfolio-ready **QA Automation & API Testing** starter project combining:
 - A lightweight **FastAPI + SQLite (WAL)** bug & triage tracker (`app/server.py`) bound to `127.0.0.1` by default (loopback QA SUT — do not expose unauthenticated on `0.0.0.0`) with pagination, search/status/severity filtering, XXE-hardened JUnit XML import, formula-safe CSV/Markdown/SARIF/JSON exports, and responsive dark-mode UI (`app/templates/index.html`)
